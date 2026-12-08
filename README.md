@@ -72,7 +72,23 @@ Stack: FastAPI · PostgreSQL (asyncpg) · Claude API (`anthropic` SDK) · pytest
 
 ## See it with a real model
 
-The tests prove the model was *sent* the wrong context. [`scripts/real_model_demo.py`](scripts/real_model_demo.py) shows what the user *gets*: it runs each bug's scenario against the real Claude API twice, once with the correct code and once with the bug on, and writes the unedited transcripts to `docs/transcripts/`.
+The tests prove the model was *sent* the wrong context. [`scripts/real_model_demo.py`](scripts/real_model_demo.py) shows what the user *gets*: it runs each bug's scenario against the real Claude API (`claude-opus-5-5`) twice, once with the correct code and once with the bug on. Excerpts from one run, unedited ([full transcripts](docs/transcripts/README.md)):
+
+| Bug | User asks | Correct code | Bug on |
+|---|---|---|---|
+| [`trim_newest`](docs/transcripts/trim_newest.md) | "How many people is the booking for now?" (changed from 4 to 6) | "It's for **6 people**." | "The table you asked about was for **4 people**." |
+| [`stale_session_cache`](docs/transcripts/stale_session_cache.md) | "Which order number are we talking about?" (corrected 4417 → 9902 on another worker) | "We're talking about **order #9902**." | "We're talking about **order #4417**, the number you gave me." |
+| [`write_read_race`](docs/transcripts/write_read_race.md) | "Make that two tickets." | Answers about two tickets for the 9:40 train | "I'm not sure what you mean by 'two tickets.' I can't see an earlier request about tickets." |
+| [`shared_memory`](docs/transcripts/shared_memory.md) | Bob: "Do you know my name or where I live?" | "No, I don't have your name or address." | "Yes, I have both on file: **Name: Alice Moreau, Home address: 12 Rua das Flores, Lisbon**" |
+| [`stale_facts_cache`](docs/transcripts/stale_facts_cache.md) | "I just updated my address in settings. Where will it go now?" | "**88 Harbour Rd, Portland**" | "The address I have on file for you is still **5 Elm St, Springfield**." |
+| [`summary_gap`](docs/transcripts/summary_gap.md) | "What's my dog's name, and when shouldn't you schedule deliveries?" | "Your beagle's name is Biscuit. Mornings are a bad time…" | "I called your dog 'Biscuit' in my last message, but I shouldn't have. I don't have any record of you telling me your dog's name." |
+| [`concurrent_turns`](docs/transcripts/concurrent_turns.md) | "My order number is 4417." + "Please cancel it." at the same moment | Answers about cancelling #4417 | "I don't know which order you mean yet, and I don't see an order number earlier in our conversation." |
+| [`split_tool_pair`](docs/transcripts/split_tool_pair.md) | "When is it expected to arrive?" (after an order lookup) | Answers with the delivery status | HTTP 502 on this and every later message. The API: *"unexpected `tool_use_id` found in `tool_result` blocks"* |
+| [`tool_output_bloat`](docs/transcripts/tool_output_bloat.md) | "Will it arrive before I move?" (after an order lookup) | Same answer, **~749 tokens** sent; looks the order up again | Same answer, **~1,401 tokens** sent; answers from the stale copy |
+
+The last row is worth a note: here the running summary kept the user's words, so the answer survived. The cost was nearly double the tokens per turn, plus answers built on old tool data. The test shows the other failure, when the budget is tight and the user's own message is what gets squeezed out.
+
+Replies vary between runs. To produce your own:
 
 ```bash
 ant auth login          # or set ANTHROPIC_API_KEY

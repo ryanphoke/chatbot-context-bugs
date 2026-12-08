@@ -40,7 +40,7 @@ OUT = ROOT / "docs" / "transcripts"
 
 @dataclass
 class Line:
-    who: str  # "user", "assistant", "note"
+    who: str  # "user", "assistant", "note", "context"
     text: str
     worker: str = ""
 
@@ -89,6 +89,16 @@ class Demo:
         for call in body.get("tool_calls", []):
             self.run.lines.append(Line("note", f"tool call: {call}", label))
         self.run.lines.append(Line("assistant", body["reply"], label))
+        ctx = body["context"]
+        summary = f"a {ctx['summary_chars']:,}-character summary" if ctx["summary_chars"] else "no summary"
+        self.run.lines.append(
+            Line(
+                "context",
+                f"Sent to the model: {len(ctx['window_message_ids'])} earlier messages verbatim, {summary}, "
+                f"~{ctx['estimated_tokens']:,} tokens in total.",
+                label,
+            )
+        )
 
     async def fact(self, key: str, value: str, *, user: str = "sam") -> None:
         client = await self.worker("A")
@@ -108,7 +118,10 @@ Scenario = Callable[[Demo], Awaitable[None]]
 
 
 async def trim_newest(d: Demo) -> None:
-    await d.worker("A", history_token_budget=150)
+    # Real replies run to 300-700 tokens. This budget always fits the first
+    # exchange but never all three, so the window has to drop something, and
+    # the bug drops the wrong end.
+    await d.worker("A", history_token_budget=1000)
     await d.say(
         "Hi! I'm planning a weekend in Lisbon in May with my partner. We love seafood, we don't "
         "mind walking, and we'd like somewhere with a view of the river if possible."
@@ -178,10 +191,12 @@ async def split_tool_pair(d: Demo) -> None:
 
 
 async def tool_output_bloat(d: Demo) -> None:
-    await d.worker("A", history_token_budget=400)
+    # Default budget. Compare the token counts under each reply: with the bug,
+    # every lookup's full JSON is re-sent on every later turn.
     await d.say("I move house on December 10th, so nothing can be delivered to this address after December 9th.")
     await d.say("Please look up order 4417.")
     await d.say("Will it arrive before I move?")
+    await d.say("Thanks. Remind me, what was the last day you said deliveries can come here?")
 
 
 SCENARIOS: dict[Bug, tuple[str, Scenario]] = {
@@ -193,7 +208,10 @@ SCENARIOS: dict[Bug, tuple[str, Scenario]] = {
     Bug.SUMMARY_GAP: ("A conversation long enough to be summarized.", summary_gap),
     Bug.CONCURRENT_TURNS: ("Two messages sent at the same moment.", concurrent_turns),
     Bug.SPLIT_TOOL_PAIR: ("A conversation continues after the assistant looked up an order.", split_tool_pair),
-    Bug.TOOL_OUTPUT_BLOAT: ("The user states a constraint, then the assistant looks up an order.", tool_output_bloat),
+    Bug.TOOL_OUTPUT_BLOAT: (
+        "The user states a constraint, then the assistant looks up an order. Compare the token counts.",
+        tool_output_bloat,
+    ),
 }
 
 
@@ -230,6 +248,8 @@ def render_run(run: Run) -> str:
         tag = f" ({line.worker})" if line.worker else ""
         if line.who == "note":
             out.append(f"> _{line.text}_{tag}")
+        elif line.who == "context":
+            out.append(f"<sub>{line.text}</sub>")
         else:
             who = "**User**" if line.who == "user" else "**Assistant**"
             text = line.text.replace("\n", "  \n") or "_(empty reply)_"
