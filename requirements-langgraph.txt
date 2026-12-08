@@ -1,0 +1,5 @@
+-r requirements-dev.txt
+
+# the LangGraph example (examples/langgraph)
+langgraph>=1.0
+langchain-core>=1.0

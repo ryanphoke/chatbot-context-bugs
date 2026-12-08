@@ -1,14 +1,37 @@
 # AI Chatbot Context & Memory: Common Bugs and How to Test for Them
 
-When users say a chat assistant "ignores what I just said", "forgot what we agreed", or "mentioned someone else's details", the model is rarely the problem. The usual cause is the code that decides **what the model is sent**. This project is a small, production-shaped chatbot built to show those bugs. It has:
+[![CI](https://github.com/ryanphoke/chatbot-context-bugs/actions/workflows/ci.yml/badge.svg)](https://github.com/ryanphoke/chatbot-context-bugs/actions/workflows/ci.yml)
+
+When users say a chat assistant "ignores what I just said", "forgot what we agreed", or "mentioned someone else's details", the model is rarely the problem. The usual cause is the code that decides **what the model is sent**. This project is a small, production-shaped chatbot and agent with nine of those bugs built in, each behind a switch, and a test that catches each one.
+
+## Is your chatbot doing this?
+
+| What users report | Likely cause | |
+|---|---|---|
+| *"I literally just told you that."* Long chats answer an older question. | Trimming drops the newest messages | [1](#1-trimming-the-newest-messages-instead-of-the-oldest-trim_newest) |
+| It forgets the last message, then remembers it. Only in production. | A per-server cache of the conversation | [2](#2-stale-cache-of-session-state-stale_session_cache) |
+| Quick follow-ups ("make that two") get confused answers. | Replying before the turn is saved | [3](#3-race-between-the-database-write-and-the-next-read-write_read_race) |
+| The assistant used **someone else's** name or address. | Memory shared between users | [4](#4-a-memory-object-shared-across-users-shared_memory) |
+| *"I updated my details, but it still uses the old ones."* | A cache in front of user data | [5](#5-stale-facts-cache-stale_facts_cache) |
+| It remembers the start and the last message, but not the middle. | The summary skips turns | [6](#6-summary-watermark-skipping-turns-summary_gap) |
+| Two quick messages get two replies that ignore each other. | No per-conversation lock | [7](#7-two-messages-to-one-session-at-the-same-moment-concurrent_turns) |
+| After looking something up, every message errors and the chat never recovers. | Trimming splits a tool call from its result | [8](#8-trimming-splits-a-tool-call-from-its-result-split_tool_pair) |
+| After a lookup it forgets what you said earlier, and costs per message jump. | Old tool output kept in full | [9](#9-old-tool-output-crowding-out-the-conversation-tool_output_bloat) |
+
+**Need this for your own app?** I audit how chatbots and agents build their context, write tests like these against your stack (FastAPI, LangChain/LangGraph, or your own framework), and fix what they find.
+
+## What's here
 
 - **A FastAPI chat service** that stores every conversation in PostgreSQL, one thread per session.
 - **Context building** that sends the last N messages within a token budget, plus a running summary of everything older.
+- **A tool** (`get_order`) the assistant calls to look up orders, so the agent-specific bugs are real.
 - **A `facts` table** the assistant reads on every turn, so an edit shows up on the very next reply.
-- **A "bug zoo"**: seven real-world context bugs, each behind a switch (`BUG_MODES=...`).
-- **Tests that catch each bug.** The fixed version passes all 29 tests. Turning on any bug makes its dedicated test fail, with a message that describes what the user would experience.
+- **A "bug zoo"**: nine real-world context bugs, each behind a switch (`BUG_MODES=...`).
+- **Tests that catch each bug.** The fixed version passes all 45 tests (39 for the app, 6 for the LangGraph example). Turning on any bug makes its dedicated test fail, with a message that describes what the user would experience.
+- **The same bugs in LangGraph** ([examples/langgraph](examples/langgraph)), for teams on LangChain.
+- **A real-model demo** that runs each scenario against Claude, fixed and buggy, and saves the transcripts.
 
-Stack: FastAPI · PostgreSQL (asyncpg) · Claude API (`anthropic` SDK) · pytest. In tests, Claude is replaced by a fake that **records exactly what it was sent**, so the suite is fast, free and deterministic.
+Stack: FastAPI · PostgreSQL (asyncpg) · Claude API (`anthropic` SDK) · pytest · Docker · GitHub Actions. In tests, Claude is replaced by a fake that **records exactly what it was sent** and validates requests the way the API does, so the suite is fast, free and deterministic.
 
 ---
 
@@ -16,30 +39,46 @@ Stack: FastAPI · PostgreSQL (asyncpg) · Claude API (`anthropic` SDK) · pytest
 
 ![Bug zoo results: each bug is caught by the test written for it](docs/bug-zoo-results.png)
 
-`python scripts/bug_zoo.py --write` runs the full suite once with no bugs and once per bug (`python scripts/render_results_image.py` then redraws the image above):
+`python scripts/bug_zoo.py --write` runs the full suite once with no bugs and once per bug, and CI runs it on every push (`python scripts/render_results_image.py` then redraws the image above):
 
-| Test (bug it targets) | fixed | trim_newest | stale_session_cache | write_read_race | shared_memory | stale_facts_cache | summary_gap | concurrent_turns |
-|---|---|---|---|---|---|---|---|---|
-| `test_trimming_keeps_newest_turns` | pass | **CAUGHT** | pass | pass | pass | pass | fail | pass |
-| `test_session_cache_sees_turns_written_by_other_workers` | pass | pass | **CAUGHT** | pass | pass | pass | pass | pass |
-| `test_follow_up_message_sees_previous_turn` | pass | pass | pass | **CAUGHT** | pass | pass | pass | pass |
-| `test_users_never_see_each_others_facts` | pass | pass | pass | pass | **CAUGHT** | pass | pass | pass |
-| `test_fact_updates_apply_on_the_very_next_turn` | pass | pass | pass | pass | pass | **CAUGHT** | pass | pass |
-| `test_every_turn_is_in_the_window_or_the_summary` | pass | pass | pass | pass | pass | pass | **CAUGHT** | pass |
-| `test_messages_sent_at_once_are_answered_one_after_the_other` | pass | pass | pass | fail | pass | pass | pass | **CAUGHT** |
+<!-- results:start -->
+| Test (bug it targets) | fixed | trim_newest | stale_session_cache | write_read_race | shared_memory | stale_facts_cache | summary_gap | concurrent_turns | split_tool_pair | tool_output_bloat |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `test_trimming_keeps_newest_turns` | pass | **CAUGHT** | pass | pass | pass | pass | fail | pass | pass | pass |
+| `test_session_cache_sees_turns_written_by_other_workers` | pass | pass | **CAUGHT** | pass | pass | pass | pass | pass | pass | pass |
+| `test_follow_up_message_sees_previous_turn` | pass | pass | pass | **CAUGHT** | pass | pass | pass | pass | pass | pass |
+| `test_users_never_see_each_others_facts` | pass | pass | pass | pass | **CAUGHT** | pass | pass | pass | pass | pass |
+| `test_fact_updates_apply_on_the_very_next_turn` | pass | pass | pass | pass | pass | **CAUGHT** | pass | pass | pass | pass |
+| `test_every_turn_is_in_the_window_or_the_summary` | pass | pass | pass | pass | pass | pass | **CAUGHT** | pass | pass | pass |
+| `test_messages_sent_at_once_are_answered_one_after_the_other` | pass | pass | pass | fail | pass | pass | pass | **CAUGHT** | pass | pass |
+| `test_trimming_never_separates_a_tool_call_from_its_result` | pass | pass | pass | pass | pass | pass | pass | pass | **CAUGHT** | pass |
+| `test_old_tool_output_does_not_crowd_out_the_users_words` | pass | pass | pass | pass | pass | pass | pass | pass | pass | **CAUGHT** |
 
 | Mode | Passed | Failed |
 |---|---|---|
-| fixed | 29 | 0 |
-| trim_newest | 28 | 1 |
-| stale_session_cache | 28 | 1 |
-| write_read_race | 27 | 2 |
-| shared_memory | 28 | 1 |
-| stale_facts_cache | 27 | 2 |
-| summary_gap | 26 | 3 |
-| concurrent_turns | 28 | 1 |
+| fixed | 45 | 0 |
+| trim_newest | 44 | 1 |
+| stale_session_cache | 44 | 1 |
+| write_read_race | 43 | 2 |
+| shared_memory | 44 | 1 |
+| stale_facts_cache | 43 | 2 |
+| summary_gap | 42 | 3 |
+| concurrent_turns | 44 | 1 |
+| split_tool_pair | 44 | 1 |
+| tool_output_bloat | 43 | 2 |
+<!-- results:end -->
 
 **CAUGHT** means the test written for that bug failed. *fail* means another test noticed it too, because bugs that lose turns have overlapping symptoms. The full generated report, with every failure message, is in [docs/bug-zoo-results.md](docs/bug-zoo-results.md). The raw pytest output for each mode is in [docs/pytest-output/](docs/pytest-output/).
+
+## See it with a real model
+
+The tests prove the model was *sent* the wrong context. [`scripts/real_model_demo.py`](scripts/real_model_demo.py) shows what the user *gets*: it runs each bug's scenario against the real Claude API twice, once with the correct code and once with the bug on, and writes the unedited transcripts to `docs/transcripts/`.
+
+```bash
+ant auth login          # or set ANTHROPIC_API_KEY
+python scripts/real_model_demo.py                    # all nine scenarios, about 70 short requests
+python scripts/real_model_demo.py --only summary_gap # just one
+```
 
 ---
 
@@ -47,13 +86,14 @@ Stack: FastAPI · PostgreSQL (asyncpg) · Claude API (`anthropic` SDK) · pytest
 
 On every `POST /chat` ([app/context.py](app/context.py)):
 
-0. The request takes the session's **lock**, so turns in one conversation are handled one at a time, across all workers. Steps 1–6 happen while it is held.
+0. The request takes the session's **lock**, so turns in one conversation are handled one at a time, across all workers. Steps 1–7 happen while it is held.
 1. **Facts** for the user are read from the `facts` table. They are not cached.
 2. **History** for the session is loaded. The process may cache it, but every read checks the thread's version in the database first.
-3. Messages not yet covered by the running summary are split into a **window** and an **overflow**. The window is the newest *N* messages, trimmed **from the oldest end** until it fits the token budget, and it always starts on a user message. The overflow is everything older.
+3. Messages not yet covered by the running summary are split into a **window** and an **overflow**. The window is the newest *N* messages, trimmed **from the oldest end** until it fits the token budget (measured as sent), and it always starts on a message the user typed, never inside a tool exchange. The overflow is everything older.
 4. The overflow is **summarized before it leaves the window**. The summary's watermark (`summarized_through`) moves to the last message that was actually summarized, and no further.
-5. Claude receives: instructions + `<user_facts>` + `<conversation_summary>` in the system prompt, then the window, then the new user message.
-6. The user message and the reply are written **in one transaction**, and the request waits for the commit before responding.
+5. Claude receives: instructions + `<user_facts>` + `<conversation_summary>` in the system prompt, then the window, then the new user message. Tool results from earlier turns are sent as short stubs.
+6. If Claude calls a tool, the app runs it and sends the result back, until Claude answers (at most 5 rounds).
+7. The whole turn (the user message, each tool call and result, and the reply) is written **in one transaction**, and the request waits for the commit before responding.
 
 The invariant that ties it together: **every earlier turn is either in the window verbatim or in the summary.** Several of the tests below check exactly that.
 
@@ -154,18 +194,68 @@ This mode also fails the `concurrent_turns` test: a per-session lock does not he
 
 > Two messages sent to the same session at the same moment were answered in parallel, each without seeing the other. Claude was asked to 'cancel it' with no order number in context, and the user got two replies that ignore each other.
 
+### 8. Trimming splits a tool call from its result: `split_tool_pair`
+
+**Symptom.** After the assistant has used a tool (looked up an order, searched a knowledge base), a long conversation suddenly starts failing. Every message gets an error, and the session never recovers. Short conversations and manual tests are fine.
+
+**Cause.** The window has to start where the user started a turn. The code checks `role == "user"`, but in the API a tool result is also a user-role message. When trimming lands inside a tool turn, the window starts with a `tool_result` whose `tool_use` was cut off, and the API rejects the request with a 400: *"unexpected `tool_use_id` found in `tool_result` blocks"*. The history doesn't change between retries, so every retry fails the same way. LangChain's `trim_messages` has the same trap if `start_on="human"` is left out (see [the LangGraph version](#the-same-bugs-in-langgraph)).
+
+**Fix.** Trim in whole turns. The window may only start on a message the user typed (`m.role == "user" and m.kind == "text"`), never inside a tool exchange ([`select_window`](app/context.py)). A turn with tools is also saved in one transaction, so a tool call can't be stored without its result.
+
+**Test.** `test_trimming_never_separates_a_tool_call_from_its_result` uses a 5-message window. Turn 1 looks up an order (4 messages), turn 2 is plain, and turn 3 must succeed with a plain user message first. The fake model checks tool pairing the way the real API does and returns the same 400.
+
+> The chat request failed with 502. The trimmed window started with a tool_result whose tool_use had been cut off, and the API rejected the request. Every later message in this session fails the same way: the conversation is stuck.
+
+### 9. Old tool output crowding out the conversation: `tool_output_bloat`
+
+**Symptom.** After the assistant looks something up, it seems to forget what the user said shortly before. Tokens per message jump and stay high for the rest of the conversation.
+
+**Cause.** Tool results are stored and re-sent in full on every later turn. One `get_order` result is about 2,500 characters of JSON. It takes most of the history budget, so the user's own earlier messages are the ones trimmed out of the verbatim window. The model sees a stale copy of the order data, but not the constraint the user gave.
+
+**Fix.** Results from earlier turns are sent as short stubs that keep the `tool_use`/`tool_result` pair intact: *"Result from an earlier turn, removed from the history to save context. Call the tool again if you need its details."* The current turn's results are sent in full, the answer that used them stays in the history, and the model can call the tool again for fresh data. The API's context editing (`clear_tool_uses`) does the same thing server-side. The token budget is measured on what is actually sent, stubs included.
+
+**Test.** `test_old_tool_output_does_not_crowd_out_the_users_words` uses a 400-token history budget. Turn 1 states a constraint ("nothing can be delivered here after Thursday"), turn 2 looks up an order, and turn 3 asks about it. The test asserts that turn 1 is still in the verbatim history.
+
+> The user's own constraint ('nothing after Thursday') was pushed out of the verbatim history by the full JSON of an earlier get_order call. Claude sees the order data but not what the user asked it to check, and every later turn pays to re-send that JSON.
+
+---
+
+## The same bugs in LangGraph
+
+[`examples/langgraph`](examples/langgraph) is a minimal LangGraph agent (`StateGraph`, `ToolNode`, a checkpointer for memory) with the same `get_order` tool. Three of the bugs are one-line mistakes in typical LangChain code:
+
+| Bug | The buggy line | The fix |
+|---|---|---|
+| Keeps the oldest messages | `trim_messages(..., strategy="first")` | `strategy="last"` |
+| Window starts on a `ToolMessage`; the API rejects it | `trim_messages(..., strategy="last")` | add `start_on="human"` |
+| Every user shares one conversation | `{"configurable": {"thread_id": "1"}}`, copied from a tutorial | a thread id per user session |
+
+```bash
+pip install -r requirements-langgraph.txt
+pytest examples/langgraph -v
+```
+
+Each check runs against the correct graph (must pass) and against the buggy one (must report the problem):
+
+```
+trim_first: the user's new question was trimmed away; the model was sent only the oldest turns
+no_start_on: the request was rejected: messages.0: unexpected tool_use_id found in tool_result blocks: call_1. ...
+shared_thread: Bob's request contained Alice's address
+```
+
 ---
 
 ## Running it
 
 ```bash
-docker compose up -d                      # PostgreSQL 16 on localhost:5434
+docker compose up -d db                   # PostgreSQL 16 on localhost:5434
 python -m venv .venv && .venv/Scripts/activate   # (macOS/Linux: source .venv/bin/activate)
-pip install -r requirements.txt
+pip install -r requirements-langgraph.txt  # app + tests + lint + the LangGraph example
 
-pytest                                    # fixed version: 29 passed
+pytest                                    # fixed version: all pass
 BUG_MODES=summary_gap pytest              # one bug on: its test fails
 python scripts/bug_zoo.py --write         # every mode, regenerates docs/
+ruff check . && ruff format --check . && mypy
 ```
 
 On Windows PowerShell, set the variable first: `$env:BUG_MODES="summary_gap"; pytest`.
@@ -173,17 +263,18 @@ On Windows PowerShell, set the variable first: `$env:BUG_MODES="summary_gap"; py
 ### With the real Claude API
 
 ```bash
-ant auth login        # or set ANTHROPIC_API_KEY
-uvicorn app.main:app --reload
+export ANTHROPIC_API_KEY=...   # or `ant auth login` when running uvicorn directly
+docker compose up --build      # database + API on localhost:8000 (APP_PORT=8010 to change)
+# or, without Docker for the app:  uvicorn app.main:app --reload
 ```
 
 ```bash
 curl -X PUT localhost:8000/users/sam/facts/name -H 'content-type: application/json' -d '{"value":"Sam"}'
 curl -X POST localhost:8000/chat -H 'content-type: application/json' \
-     -d '{"session_id":"s1","user_id":"sam","message":"Hi! What is my name?"}'
+     -d '{"session_id":"s1","user_id":"sam","message":"Hi! What is my name? And can you look up order 4417?"}'
 ```
 
-Each response includes a `context` block (message ids in the window, summary watermark, facts used, estimated tokens), so you can watch the context change turn by turn. Start the server with `BUG_MODES=shared_memory` (or any other mode) to see a bug live.
+Each response includes a `context` block (message ids in the window, summary watermark, facts used, estimated tokens), so you can watch the context change turn by turn. Responses also list any `tool_calls` made. Start the server with `BUG_MODES=shared_memory` (or any other mode) to see a bug live.
 
 | Endpoint | Purpose |
 |---|---|
@@ -199,25 +290,31 @@ Settings (environment variables): `DATABASE_URL`, `CLAUDE_MODEL` (default `claud
 
 ```
 app/
-  main.py      FastAPI app, chat endpoint, facts API, the write path
-  context.py   window selection, running summary, system prompt, WorkingMemory
+  main.py      FastAPI app, chat endpoint and tool loop, facts API, the write path
+  context.py   window selection, running summary, tool-result stubs, system prompt
   memory.py    session history cache and facts reader (correct + buggy variants)
   store.py     PostgreSQL access (plain SQL, asyncpg) and the per-session lock
+  tools.py     the get_order tool and its demo data
   llm.py       Claude client wrapper
   config.py    settings and the Bug enum
   schema.sql   sessions, messages, session_summaries, facts
 tests/
   test_bug_zoo.py   one test per bug
-  test_api.py       chat, storage, isolation, summaries, budget, facts
+  test_api.py       chat, tools, storage, isolation, summaries, budget, facts
   test_context.py   window selection unit tests
   test_llm.py       Claude wrapper with the SDK mocked
-  fakes.py          recording fake for Claude
-scripts/bug_zoo.py  runs every mode and writes docs/
-scripts/render_results_image.py  draws docs/bug-zoo-results.png
+  fakes.py          recording fake for Claude that validates requests like the API
+examples/langgraph/ the LangGraph agent and its bug checks
+scripts/
+  bug_zoo.py               runs every mode and writes docs/
+  render_results_image.py  draws docs/bug-zoo-results.png
+  real_model_demo.py       fixed vs buggy transcripts from the real API
+.github/workflows/ci.yml   lint, types, the full bug zoo, Docker build
 ```
 
 ## Notes and limits
 
 - Token counts use a simple estimate (~4 characters per token). That is enough for budgeting a window. Use the API's token-counting endpoint if you need exact numbers.
+- Thinking blocks are passed back unchanged within a turn's tool loop, as the API requires, but not stored. They are bound to the exact history that produced them, and context building trims and summarizes that history on later turns.
 - Tests run against a real PostgreSQL, not SQLite or mocks. Several of these bugs depend on real transactions and on several processes sharing one database.
 - `ensure_session` uses `INSERT ... ON CONFLICT DO NOTHING` and then a plain read. A no-op `DO UPDATE` would rewrite the session row on every turn, and its row lock waits on any in-flight message insert for that session (the foreign key holds a key-share lock on the row). That serializes requests by accident and can hide real races such as `write_read_race`.

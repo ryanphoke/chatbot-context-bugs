@@ -190,3 +190,50 @@ async def test_messages_sent_at_once_are_answered_one_after_the_other(make_worke
 
     stored = (await worker_a.client.get("/sessions/s1/messages")).json()
     assert [m["role"] for m in stored] == ["user", "assistant"] * 2
+
+
+# --------------------------------------------------------------------------
+# 8. Trimming splits a tool call from its result
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.catches(Bug.SPLIT_TOOL_PAIR)
+async def test_trimming_never_separates_a_tool_call_from_its_result(make_worker):
+    """After a turn that used a tool, the conversation keeps working as old turns are trimmed."""
+    # A 5-message window. A turn with a tool call is 4 messages, so as the
+    # window slides forward its edge eventually lands inside one.
+    w = await make_worker(recent_messages=5)
+    await w.chat("s1", "u1", "[turn-1] Please look up order 4417.")
+    await w.chat("s1", "u1", "[turn-2] Thanks, that's helpful.")
+
+    resp = await w.client.post(
+        "/chat", json={"session_id": "s1", "user_id": "u1", "message": "[turn-3] When will it arrive?"}
+    )
+    assert resp.status_code == 200, (
+        f"The chat request failed with {resp.status_code}. The trimmed window started with a "
+        "tool_result whose tool_use had been cut off, and the API rejected the request. Every later "
+        "message in this session fails the same way: the conversation is stuck."
+    )
+    first = w.llm.last.messages[0]
+    assert first["role"] == "user" and isinstance(first["content"], str)
+
+
+# --------------------------------------------------------------------------
+# 9. Old tool output crowding out the conversation
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.catches(Bug.TOOL_OUTPUT_BLOAT)
+async def test_old_tool_output_does_not_crowd_out_the_users_words(make_worker):
+    """What the user said stays verbatim; an old 2,500-character tool result does not."""
+    w = await make_worker(recent_messages=20, history_token_budget=400)
+    await w.chat("s1", "u1", "[turn-1] I move house on Friday, so nothing can be delivered here after Thursday.")
+    await w.chat("s1", "u1", "[turn-2] Please look up order 4417.")
+    await w.chat("s1", "u1", "[turn-3] Will it arrive in time?")
+
+    history = w.llm.last.history_text
+    assert "[turn-1]" in history, (
+        "The user's own constraint ('nothing after Thursday') was pushed out of the verbatim history "
+        "by the full JSON of an earlier get_order call. Claude sees the order data but not what the "
+        "user asked it to check, and every later turn pays to re-send that JSON."
+    )

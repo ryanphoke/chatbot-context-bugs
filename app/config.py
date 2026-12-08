@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 
-class Bug(str, Enum):
+class Bug(StrEnum):
     TRIM_NEWEST = "trim_newest"
     """Over budget, the context builder drops the NEWEST turns instead of the oldest."""
 
@@ -37,6 +37,12 @@ class Bug(str, Enum):
 
     CONCURRENT_TURNS = "concurrent_turns"
     """Two messages sent to one session at once are answered in parallel, each blind to the other."""
+
+    SPLIT_TOOL_PAIR = "split_tool_pair"
+    """Trimming starts the window on a tool_result whose tool_use was cut off; the API rejects it."""
+
+    TOOL_OUTPUT_BLOAT = "tool_output_bloat"
+    """Old tool results stay in history verbatim and push the user's own words out of the window."""
 
 
 def parse_bugs(raw: str | None) -> frozenset[Bug]:
@@ -73,7 +79,7 @@ class Settings:
         return bug in self.bugs
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         defaults = cls()
         return cls(
             database_url=os.getenv("DATABASE_URL", defaults.database_url),

@@ -20,7 +20,10 @@ RESULTS = ROOT / "docs" / "bug-zoo-results.md"
 OUT = ROOT / "docs" / "bug-zoo-results.png"
 
 BROWSERS = [
-    "chrome", "google-chrome", "chromium", "msedge",
+    "chrome",
+    "google-chrome",
+    "chromium",
+    "msedge",
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -28,13 +31,13 @@ BROWSERS = [
 
 
 def table_after(md: str, heading: str) -> list[list[str]]:
-    lines = md[md.index(heading):].splitlines()[2:]
+    lines = md[md.index(heading) :].splitlines()[2:]
     rows = []
     for line in lines:
         if not line.startswith("|"):
             break
         rows.append([c.strip() for c in line.strip("|").split("|")])
-    return [rows[0]] + rows[2:]  # drop the |---| separator
+    return [rows[0], *rows[2:]]  # drop the |---| separator
 
 
 def strip_md(text: str) -> str:
@@ -53,7 +56,7 @@ def build_html(md: str) -> str:
     for row in matrix[1:]:
         test, bug = strip_md(row[0]).rsplit(" (", 1)
         cells = []
-        for mode, raw in zip(modes, row[1:]):
+        for mode, raw in zip(modes, row[1:], strict=False):
             value = strip_md(raw)
             label = {"CAUGHT": "CAUGHT", "fail": "fail", "pass": "pass"}[value]
             cls = f"{label.lower()} {'fixed' if mode == 'fixed' else ''}"
@@ -65,7 +68,7 @@ def build_html(md: str) -> str:
     foot = "".join(
         f'<td class="total {"fixed" if m == "fixed" else ""}">'
         f'<b>{totals[m][0]}</b> passed<br><span class="{"bad" if totals[m][1] != "0" else "good"}">'
-        f'{totals[m][1]} failed</span></td>'
+        f"{totals[m][1]} failed</span></td>"
         for m in modes
     )
     total_tests = int(totals["fixed"][0]) + int(totals["fixed"][1])
@@ -127,11 +130,18 @@ def main() -> int:
         src.write_text(page, encoding="utf-8")
         subprocess.run(
             [
-                find_browser(), "--headless=new", "--disable-gpu", "--hide-scrollbars",
-                "--force-device-scale-factor=2", "--window-size=1500,720",
-                f"--screenshot={OUT}", src.as_uri(),
+                find_browser(),
+                "--headless=new",
+                "--disable-gpu",
+                "--hide-scrollbars",
+                "--force-device-scale-factor=2",
+                "--window-size=1840,860",
+                f"--screenshot={OUT}",
+                src.as_uri(),
             ],
-            check=True, capture_output=True, timeout=60,
+            check=True,
+            capture_output=True,
+            timeout=60,
         )
     print(f"wrote {OUT.relative_to(ROOT)}")
     return 0

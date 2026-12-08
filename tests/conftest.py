@@ -25,9 +25,7 @@ from app.main import create_app
 from app.store import SCHEMA_PATH
 from tests.fakes import FakeLLM
 
-TEST_DATABASE_URL = os.getenv(
-    "TEST_DATABASE_URL", "postgresql://postgres:postgres@localhost:5434/agent_demo"
-)
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "postgresql://postgres:postgres@localhost:5434/agent_demo")
 ACTIVE_BUGS = parse_bugs(os.getenv("BUG_MODES"))
 
 
@@ -49,9 +47,7 @@ class Worker:
     settings: Settings
 
     async def chat(self, session_id: str, user_id: str, message: str) -> dict:
-        resp = await self.client.post(
-            "/chat", json={"session_id": session_id, "user_id": user_id, "message": message}
-        )
+        resp = await self.client.post("/chat", json={"session_id": session_id, "user_id": user_id, "message": message})
         assert resp.status_code == 200, resp.text
         return resp.json()
 

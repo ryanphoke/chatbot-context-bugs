@@ -1,7 +1,7 @@
 """Run the whole test suite once per bug mode and summarize what each run caught.
 
     python scripts/bug_zoo.py              # prints the matrix
-    python scripts/bug_zoo.py --write      # also writes docs/bug-zoo-results.md
+    python scripts/bug_zoo.py --write      # also writes docs/ and the README tables
 
 Needs the test database running (docker compose up -d).
 """
@@ -53,8 +53,20 @@ def run_mode(mode: str) -> Run:
         xml_path = Path(tmp) / "junit.xml"
         proc = subprocess.run(
             [
-                sys.executable, "-m", "pytest", "-vv", "--tb=no", "-o", "console_output_style=classic", "-rf", "--color=no",
-                "-p", "no:cacheprovider", "-o", "junit_family=xunit1", f"--junitxml={xml_path}",
+                sys.executable,
+                "-m",
+                "pytest",
+                "-vv",
+                "--tb=no",
+                "-rf",
+                "--color=no",
+                "-o",
+                "console_output_style=classic",
+                "-p",
+                "no:cacheprovider",
+                "-o",
+                "junit_family=xunit1",
+                f"--junitxml={xml_path}",
             ],
             cwd=ROOT,
             env=env,
@@ -127,13 +139,38 @@ def render(runs: list[Run]) -> str:
                 lines.append("")
         others = [r for r in run.failed if r.catches != run.mode]
         if others:
-            lines.append(
-                "Also failed: " + ", ".join(f"`{r.name.split('::')[1]}`" for r in others)
-            )
+            lines.append("Also failed: " + ", ".join(f"`{r.name.split('::')[1]}`" for r in others))
             lines.append("")
 
     lines += ["", f"General tests (no bug target): {len(other_tests)}, all run in every mode.", ""]
     return "\n".join(lines)
+
+
+def render_readme_tables(runs: list[Run]) -> str:
+    """The compact version of the matrix and totals that goes in README.md."""
+    zoo_tests = [r for r in runs[0].results.values() if r.catches]
+    lines = ["| Test (bug it targets) | " + " | ".join(r.mode for r in runs) + " |", "|---|" + "---|" * len(runs)]
+    for t in zoo_tests:
+        cells = []
+        for run in runs:
+            res = run.results[t.name]
+            cells.append("pass" if res.passed else ("**CAUGHT**" if run.mode == t.catches else "fail"))
+        lines.append(f"| `{t.name.split('::')[1]}` | " + " | ".join(cells) + " |")
+    lines += ["", "| Mode | Passed | Failed |", "|---|---|---|"]
+    for run in runs:
+        lines.append(f"| {run.mode} | {len(run.results) - len(run.failed)} | {len(run.failed)} |")
+    return "\n".join(lines)
+
+
+def update_readme(runs: list[Run]) -> None:
+    readme = ROOT / "README.md"
+    text = readme.read_text(encoding="utf-8")
+    start, end = "<!-- results:start -->", "<!-- results:end -->"
+    if start in text and end in text:
+        before, rest = text.split(start, 1)
+        _, after = rest.split(end, 1)
+        readme.write_text(f"{before}{start}\n{render_readme_tables(runs)}\n{end}{after}", encoding="utf-8")
+        print("updated README.md results tables")
 
 
 MACHINE_SPECIFIC = ("platform ", "rootdir:", "cachedir:", "plugins:", "configfile:", "asyncio:")
@@ -192,11 +229,10 @@ def main() -> int:
                 encoding="utf-8",
             )
         print(f"wrote {raw_dir.relative_to(ROOT)}/<mode>.txt")
+        update_readme(runs)
 
     fixed_ok = not runs[0].failed
-    all_caught = all(
-        any(r.catches == run.mode and not r.passed for r in run.results.values()) for run in runs[1:]
-    )
+    all_caught = all(any(r.catches == run.mode and not r.passed for r in run.results.values()) for run in runs[1:])
     return 0 if fixed_ok and all_caught else 1
 
 

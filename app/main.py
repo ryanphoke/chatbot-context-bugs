@@ -14,12 +14,22 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .config import Bug, Settings
-from .context import LLM, ContextBuilder, WorkingMemory
+from .context import LLM, ContextBuilder, LLMTurn, WorkingMemory
 from .llm import AnthropicLLM, ClaudeNotConfigured, ClaudeRefusal
 from .memory import FactsReader, SessionHistoryCache
-from .store import SessionOwnershipError, Store
+from .store import NewMessage, SessionOwnershipError, Store
+from .tools import TOOLS, render_blocks, tool_result_block
 
 log = logging.getLogger("agent_demo")
+
+MAX_TOOL_ROUNDS = 5
+"""How many rounds of tool calls one turn may make before the request is abandoned."""
+
+# Block types worth keeping in stored history. Thinking blocks are bound to the
+# exact conversation that produced them; since context building trims and
+# summarizes the history, they would no longer match on a later turn. They are
+# passed back unchanged within the turn's own tool loop, then dropped.
+STORED_BLOCK_TYPES = {"text", "tool_use"}
 
 
 class ChatRequest(BaseModel):
@@ -39,6 +49,7 @@ class ContextInfo(BaseModel):
 class ChatResponse(BaseModel):
     session_id: str
     reply: str
+    tool_calls: list[str] = Field(default_factory=list)
     context: ContextInfo
 
 
@@ -66,9 +77,7 @@ class Runtime:
             self._llm = AnthropicLLM(model=s.model)
         self.store = await Store.connect(s.database_url, write_latency_s=s.write_latency_s)
         self.history = SessionHistoryCache(self.store, trust_blindly=s.has(Bug.STALE_SESSION_CACHE))
-        facts = FactsReader(
-            self.store, cache_ttl_s=s.facts_cache_ttl_s if s.has(Bug.STALE_FACTS_CACHE) else None
-        )
+        facts = FactsReader(self.store, cache_ttl_s=s.facts_cache_ttl_s if s.has(Bug.STALE_FACTS_CACHE) else None)
         self.builder = ContextBuilder(s, self.store, self._llm, self.history, facts)
 
     async def stop(self) -> None:
@@ -96,10 +105,33 @@ class Runtime:
             return nullcontext()
         return self.store.session_lock(session_id)
 
-    async def persist_turn(self, session_id: str, user_text: str, reply: str) -> None:
+    async def persist_turn(self, session_id: str, messages: list[NewMessage]) -> None:
         assert self.store and self.history
-        new_messages = await self.store.append_turn(session_id, user_text, reply)
-        self.history.on_write(session_id, new_messages)
+        stored = await self.store.append_turn(session_id, messages)
+        self.history.on_write(session_id, stored)
+
+    async def run_turn(self, system: str, messages: list[dict]) -> tuple[LLMTurn, list[NewMessage]]:
+        """Call the model, running any tools it asks for, until it answers.
+
+        Returns the final model turn and the tool messages to store with the
+        turn: one (assistant tool_use, user tool_result) pair per round.
+        """
+        convo = list(messages)
+        tool_messages: list[NewMessage] = []
+        for _ in range(MAX_TOOL_ROUNDS):
+            turn = await self.llm.reply(system, convo, TOOLS)
+            if turn.stop_reason != "tool_use" or not turn.tool_uses:
+                return turn, tool_messages
+            results = [tool_result_block(b) for b in turn.tool_uses]
+            convo.append({"role": "assistant", "content": turn.content})
+            convo.append({"role": "user", "content": results})
+            kept = [b for b in turn.content if b.get("type") in STORED_BLOCK_TYPES]
+            tool_messages.append(NewMessage("assistant", render_blocks(kept), kept))
+            tool_messages.append(NewMessage("user", render_blocks(results), results))
+        raise HTTPException(
+            502,
+            f"Still calling tools after {MAX_TOOL_ROUNDS} rounds. Nothing was saved; please retry.",
+        )
 
 
 def create_app(settings: Settings | None = None, llm: LLM | None = None) -> FastAPI:
@@ -126,7 +158,7 @@ def create_app(settings: Settings | None = None, llm: LLM | None = None) -> Fast
         try:
             await runtime.store.ensure_session(req.session_id, req.user_id)
         except SessionOwnershipError:
-            raise HTTPException(403, "This session belongs to a different user.")
+            raise HTTPException(403, "This session belongs to a different user.") from None
 
         # One turn at a time per session: build the context, call Claude and
         # commit the turn while holding the session's lock, so a message sent
@@ -135,30 +167,41 @@ def create_app(settings: Settings | None = None, llm: LLM | None = None) -> Fast
             memory = runtime.memory_for_request()
             try:
                 ctx = await runtime.builder.build(req.session_id, req.user_id, req.message, memory)
-                reply = await runtime.llm.reply(ctx.system, ctx.messages)
+                final, tool_messages = await runtime.run_turn(ctx.system, ctx.messages)
             except ClaudeRefusal as exc:
-                raise HTTPException(422, str(exc))
+                raise HTTPException(422, str(exc)) from exc
             except ClaudeNotConfigured as exc:
-                raise HTTPException(503, str(exc))
+                raise HTTPException(503, str(exc)) from exc
             except anthropic.APIStatusError as exc:
                 log.error("Claude API error %s: %s", exc.status_code, exc.message)
-                raise HTTPException(502, "The language model request failed. Nothing was saved; please retry.")
-            except anthropic.APIConnectionError:
-                raise HTTPException(503, "Could not reach the language model. Nothing was saved; please retry.")
+                raise HTTPException(502, "The language model request failed. Nothing was saved; please retry.") from exc
+            except anthropic.APIConnectionError as exc:
+                raise HTTPException(
+                    503, "Could not reach the language model. Nothing was saved; please retry."
+                ) from exc
+
+            reply = final.text
+            turn_messages = [NewMessage("user", req.message), *tool_messages, NewMessage("assistant", reply)]
 
             if runtime.settings.has(Bug.WRITE_READ_RACE):
                 # BUG: "don't make the user wait for the DB". The response goes out
                 # before the turn is committed, so a fast follow-up message builds
                 # its context from a history that doesn't contain this turn yet.
-                task = asyncio.create_task(runtime.persist_turn(req.session_id, req.message, reply))
+                task = asyncio.create_task(runtime.persist_turn(req.session_id, turn_messages))
                 runtime.pending_writes.add(task)
                 task.add_done_callback(runtime.pending_writes.discard)
             else:
-                await runtime.persist_turn(req.session_id, req.message, reply)
+                await runtime.persist_turn(req.session_id, turn_messages)
 
         return ChatResponse(
             session_id=req.session_id,
             reply=reply,
+            tool_calls=[
+                f"{b['name']}({', '.join(f'{k}={v!r}' for k, v in (b.get('input') or {}).items())})"
+                for m in tool_messages
+                for b in (m.blocks or [])
+                if b.get("type") == "tool_use"
+            ],
             context=ContextInfo(
                 window_message_ids=ctx.window_ids,
                 summarized_through=ctx.summary.summarized_through,

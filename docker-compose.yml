@@ -13,3 +13,17 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  # The chat API. `docker compose up` starts both; tests only need `db`.
+  app:
+    build: .
+    container_name: agent-demo-app
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/agent_demo
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      BUG_MODES: ${BUG_MODES:-}
+    ports:
+      - "${APP_PORT:-8000}:8000"

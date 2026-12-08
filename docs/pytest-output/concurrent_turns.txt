@@ -2,8 +2,8 @@ $ BUG_MODES=concurrent_turns pytest -vv --tb=no -rf
 
 ======================================= test session starts =======================================
 bug modes: concurrent_turns
-testpaths: tests
-collecting ... collected 29 items
+testpaths: tests, examples/langgraph
+collecting ... collected 45 items
 
 tests/test_api.py::test_chat_stores_both_messages_of_a_turn PASSED
 tests/test_api.py::test_previous_turns_are_sent_in_order PASSED
@@ -14,6 +14,9 @@ tests/test_api.py::test_summary_is_not_recomputed_for_already_summarized_turns P
 tests/test_api.py::test_context_respects_token_budget PASSED
 tests/test_api.py::test_facts_crud PASSED
 tests/test_api.py::test_facts_written_directly_to_the_db_are_used PASSED
+tests/test_api.py::test_a_tool_turn_is_stored_as_one_unit PASSED
+tests/test_api.py::test_earlier_tool_results_are_sent_as_short_stubs PASSED
+tests/test_api.py::test_unknown_order_is_returned_as_a_tool_error PASSED
 tests/test_bug_zoo.py::test_trimming_keeps_newest_turns PASSED
 tests/test_bug_zoo.py::test_session_cache_sees_turns_written_by_other_workers PASSED
 tests/test_bug_zoo.py::test_follow_up_message_sees_previous_turn PASSED
@@ -21,6 +24,8 @@ tests/test_bug_zoo.py::test_users_never_see_each_others_facts PASSED
 tests/test_bug_zoo.py::test_fact_updates_apply_on_the_very_next_turn PASSED
 tests/test_bug_zoo.py::test_every_turn_is_in_the_window_or_the_summary PASSED
 tests/test_bug_zoo.py::test_messages_sent_at_once_are_answered_one_after_the_other FAILED
+tests/test_bug_zoo.py::test_trimming_never_separates_a_tool_call_from_its_result PASSED
+tests/test_bug_zoo.py::test_old_tool_output_does_not_crowd_out_the_users_words PASSED
 tests/test_context.py::test_window_is_last_n_messages_when_under_budget PASSED
 tests/test_context.py::test_window_never_starts_with_an_assistant_message PASSED
 tests/test_context.py::test_window_and_overflow_partition_the_history PASSED
@@ -30,11 +35,22 @@ tests/test_context.py::test_empty_history PASSED
 tests/test_context.py::test_system_prompt_contains_facts_and_summary PASSED
 tests/test_context.py::test_system_prompt_without_summary_or_facts PASSED
 tests/test_context.py::test_estimate_tokens_grows_with_length PASSED
-tests/test_llm.py::test_reply_sends_system_and_messages_and_returns_text PASSED
+tests/test_context.py::test_window_never_starts_with_a_tool_result PASSED
+tests/test_context.py::test_split_tool_pair_bug_starts_the_window_on_a_tool_result PASSED
+tests/test_context.py::test_compacted_tool_result_keeps_its_pairing PASSED
+tests/test_llm.py::test_reply_sends_system_messages_and_tools_and_returns_blocks PASSED
+tests/test_llm.py::test_reply_keeps_thinking_and_tool_use_blocks_unchanged PASSED
+tests/test_llm.py::test_summarize_sends_no_tools PASSED
 tests/test_llm.py::test_summarize_includes_previous_summary_and_new_messages PASSED
 tests/test_llm.py::test_refusal_is_raised_not_returned_as_text PASSED
 tests/test_llm.py::test_missing_credentials_become_a_clear_error PASSED
+examples/langgraph/test_lg_chatbot.py::test_correct_graph_passes[trim_first] PASSED
+examples/langgraph/test_lg_chatbot.py::test_correct_graph_passes[no_start_on] PASSED
+examples/langgraph/test_lg_chatbot.py::test_correct_graph_passes[shared_thread] PASSED
+examples/langgraph/test_lg_chatbot.py::test_bug_is_caught[trim_first] PASSED
+examples/langgraph/test_lg_chatbot.py::test_bug_is_caught[no_start_on] PASSED
+examples/langgraph/test_lg_chatbot.py::test_bug_is_caught[shared_thread] PASSED
 
 ===================================== short test summary info =====================================
 FAILED tests/test_bug_zoo.py::test_messages_sent_at_once_are_answered_one_after_the_other - AssertionError: Two messages sent to the same session at the same moment were answered in parallel, each without seeing the other. Claude was asked to 'cancel it' with no order number in context, and the user got two replies tha ...
-================================== 1 failed, 28 passed in 3.48s ===================================
+================================== 1 failed, 44 passed in 4.37s ===================================

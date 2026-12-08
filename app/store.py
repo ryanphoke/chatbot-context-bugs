@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,12 +18,39 @@ class Message:
     id: int
     role: str
     content: str
+    blocks: list[dict] | None = None
+    """API content blocks for tool turns; None for plain text messages."""
+
+    @property
+    def kind(self) -> str:
+        """'text', 'tool_use' (assistant calling tools) or 'tool_result' (results sent back)."""
+        if self.blocks:
+            types = {b.get("type") for b in self.blocks}
+            if self.role == "user" and types == {"tool_result"}:
+                return "tool_result"
+            if self.role == "assistant" and "tool_use" in types:
+                return "tool_use"
+        return "text"
+
+
+@dataclass(frozen=True)
+class NewMessage:
+    """A message about to be stored (no id yet)."""
+
+    role: str
+    content: str
+    blocks: list[dict] | None = None
 
 
 @dataclass(frozen=True)
 class SummaryState:
     summary: str = ""
     summarized_through: int = 0
+
+
+def _message(row) -> Message:
+    blocks = row["blocks"]
+    return Message(row["id"], row["role"], row["content"], json.loads(blocks) if blocks else None)
 
 
 class SessionOwnershipError(Exception):
@@ -44,7 +72,7 @@ class Store:
         self.write_latency_s = write_latency_s
 
     @classmethod
-    async def connect(cls, dsn: str, write_latency_s: float = 0.0) -> "Store":
+    async def connect(cls, dsn: str, write_latency_s: float = 0.0) -> Store:
         pool = await asyncpg.create_pool(dsn, min_size=1, max_size=10)
         lock_pool = await asyncpg.create_pool(dsn, min_size=1, max_size=20)
         store = cls(pool, lock_pool, write_latency_s)
@@ -86,24 +114,23 @@ class Store:
         Different sessions never wait for each other (barring a hash collision,
         which only costs a little extra waiting).
         """
-        async with self.lock_pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock($1, hashtext($2))",
-                    SESSION_LOCK_NAMESPACE,
-                    session_id,
-                )
-                yield
+        async with self.lock_pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+                SESSION_LOCK_NAMESPACE,
+                session_id,
+            )
+            yield
 
     # ---- messages -------------------------------------------------------
 
     async def list_messages(self, session_id: str) -> list[Message]:
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                "SELECT id, role, content FROM messages WHERE session_id = $1 ORDER BY id",
+                "SELECT id, role, content, blocks FROM messages WHERE session_id = $1 ORDER BY id",
                 session_id,
             )
-        return [Message(r["id"], r["role"], r["content"]) for r in rows]
+        return [_message(r) for r in rows]
 
     async def latest_message_id(self, session_id: str) -> int:
         """Cheap 'version' of a thread: the id of its newest message (0 if empty)."""
@@ -114,28 +141,32 @@ class Store:
             )
         return int(value)
 
-    async def append_turn(self, session_id: str, user_text: str, assistant_text: str) -> list[Message]:
-        """Persist a user message and the assistant's reply in ONE transaction.
+    async def append_turn(self, session_id: str, messages: list[NewMessage]) -> list[Message]:
+        """Persist every message of one turn in ONE transaction.
 
-        Either both are stored or neither is, so a thread never ends up with a
-        question and no answer (or an answer to a question that isn't there).
+        The user message, any tool calls and results, and the reply are stored
+        together or not at all, so a thread never ends up with a question and no
+        answer, or a tool call with no result (which the API would reject).
         """
-        async with self.pool.acquire() as conn:
-            async with conn.transaction():
-                rows = await conn.fetch(
+        stored = []
+        async with self.pool.acquire() as conn, conn.transaction():
+            for m in messages:
+                row = await conn.fetchrow(
                     """
-                    INSERT INTO messages (session_id, role, content)
-                    VALUES ($1, 'user', $2), ($1, 'assistant', $3)
-                    RETURNING id, role, content
-                    """,
+                        INSERT INTO messages (session_id, role, content, blocks)
+                        VALUES ($1, $2, $3, $4::jsonb)
+                        RETURNING id, role, content, blocks
+                        """,
                     session_id,
-                    user_text,
-                    assistant_text,
+                    m.role,
+                    m.content,
+                    json.dumps(m.blocks) if m.blocks is not None else None,
                 )
-                if self.write_latency_s:
-                    # Simulates a slow commit (busy DB, network hop, replica lag).
-                    await asyncio.sleep(self.write_latency_s)
-        return sorted((Message(r["id"], r["role"], r["content"]) for r in rows), key=lambda m: m.id)
+                stored.append(_message(row))
+            if self.write_latency_s:
+                # Simulates a slow commit (busy DB, network hop, replica lag).
+                await asyncio.sleep(self.write_latency_s)
+        return stored
 
     # ---- summaries ------------------------------------------------------
 
@@ -169,9 +200,7 @@ class Store:
 
     async def get_facts(self, user_id: str) -> dict[str, str]:
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT key, value FROM facts WHERE user_id = $1 ORDER BY key", user_id
-            )
+            rows = await conn.fetch("SELECT key, value FROM facts WHERE user_id = $1 ORDER BY key", user_id)
         return {r["key"]: r["value"] for r in rows}
 
     async def upsert_fact(self, user_id: str, key: str, value: str) -> None:
@@ -188,7 +217,5 @@ class Store:
 
     async def delete_fact(self, user_id: str, key: str) -> bool:
         async with self.pool.acquire() as conn:
-            status = await conn.execute(
-                "DELETE FROM facts WHERE user_id = $1 AND key = $2", user_id, key
-            )
+            status = await conn.execute("DELETE FROM facts WHERE user_id = $1 AND key = $2", user_id, key)
         return status.endswith(" 1")

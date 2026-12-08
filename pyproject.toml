@@ -1,4 +1,26 @@
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-testpaths = ["tests"]
+testpaths = ["tests", "examples/langgraph"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+ignore = [
+    "RUF001", "RUF002", "RUF003",  # typographic characters in prose are intentional
+    "SIM108",  # the if/else blocks that switch bugs on carry BUG: comments; keep them as blocks
+]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/render_results_image.py" = ["E501"]  # inline CSS
+
+[tool.mypy]
+python_version = "3.12"
+packages = ["app"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true

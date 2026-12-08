@@ -7,13 +7,20 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 -- Every message in every thread. `id` is a global, monotonically increasing
 -- sequence, so "newest" and "oldest" are never ambiguous (timestamps can tie).
+-- A turn that uses tools is stored as: user text, then one or more
+-- (assistant tool_use, user tool_result) pairs, then the assistant's answer.
 CREATE TABLE IF NOT EXISTS messages (
     id          BIGSERIAL PRIMARY KEY,
     session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     role        TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     content     TEXT NOT NULL,
+    -- API content blocks for tool turns (tool_use / tool_result), NULL for
+    -- plain text messages. `content` always holds a readable text rendering,
+    -- which is what the summarizer reads.
+    blocks      JSONB,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS blocks JSONB;
 CREATE INDEX IF NOT EXISTS messages_session_id_idx ON messages (session_id, id);
 
 -- Running summary of the part of a thread that no longer fits in the window.

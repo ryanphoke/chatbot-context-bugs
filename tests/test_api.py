@@ -91,3 +91,31 @@ async def test_facts_written_directly_to_the_db_are_used(worker):
 
     await worker.chat("s1", "u1", "what plan am I on?")
     assert "- plan: enterprise" in worker.llm.last.system
+
+
+async def test_a_tool_turn_is_stored_as_one_unit(worker):
+    body = await worker.chat("s1", "u1", "Please look up order 4417.")
+    assert body["tool_calls"] == ["get_order(order_id='4417')"]
+
+    stored = (await worker.client.get("/sessions/s1/messages")).json()
+    assert [m["role"] for m in stored] == ["user", "assistant", "user", "assistant"]
+    assert stored[1]["blocks"][-1]["type"] == "tool_use"
+    assert stored[2]["blocks"][0]["type"] == "tool_result"
+    # Within the turn, the model received the tool result in full.
+    assert '"tracking_number": "PC00004417US"' in worker.llm.last.text
+
+
+async def test_earlier_tool_results_are_sent_as_short_stubs(worker):
+    await worker.chat("s1", "u1", "Please look up order 4417.")
+    await worker.chat("s1", "u1", "Thanks. Does it need a signature?")
+
+    sent = worker.llm.last
+    assert "PC00004417US" not in sent.text, "an old tool result was re-sent in full"
+    assert "removed from the history" in sent.history_text
+    assert sent.messages[1]["content"][-1]["type"] == "tool_use"  # the pair itself is kept
+
+
+async def test_unknown_order_is_returned_as_a_tool_error(worker):
+    await worker.chat("s1", "u1", "Please look up order 4410.")
+    stored = (await worker.client.get("/sessions/s1/messages")).json()
+    assert stored[2]["blocks"][0]["is_error"] is True

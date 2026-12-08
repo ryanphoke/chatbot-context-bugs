@@ -1,6 +1,6 @@
 """Unit tests for window selection (no database)."""
 
-from app.context import build_system_prompt, estimate_tokens, select_window, window_tokens
+from app.context import build_system_prompt, estimate_tokens, select_window, to_api_message, window_tokens
 from app.store import Message
 
 
@@ -64,3 +64,38 @@ def test_system_prompt_without_summary_or_facts():
 
 def test_estimate_tokens_grows_with_length():
     assert estimate_tokens("a" * 400) > estimate_tokens("a" * 40)
+
+
+def tool_turn(start_id: int, order_id: str = "4417") -> list[Message]:
+    """A turn that used a tool: user text, tool_use, tool_result, answer."""
+    call = {"type": "tool_use", "id": f"toolu_{start_id}", "name": "get_order", "input": {"order_id": order_id}}
+    result = {"type": "tool_result", "tool_use_id": f"toolu_{start_id}", "content": "{...order json...}"}
+    return [
+        Message(start_id, "user", f"look up order {order_id}"),
+        Message(start_id + 1, "assistant", "[called get_order]", [call]),
+        Message(start_id + 2, "user", "[tool result] {...}", [result]),
+        Message(start_id + 3, "assistant", "It ships Friday."),
+    ]
+
+
+def test_window_never_starts_with_a_tool_result():
+    msgs = [*tool_turn(1), Message(5, "user", "thanks"), Message(6, "assistant", "you're welcome")]
+    window, overflow = select_window(msgs, recent_messages=5, token_budget=10_000)
+    assert window[0].kind == "text" and window[0].role == "user"
+    assert [m.id for m in window] == [5, 6]
+    assert overflow + window == msgs
+
+
+def test_split_tool_pair_bug_starts_the_window_on_a_tool_result():
+    msgs = [*tool_turn(1), Message(5, "user", "thanks"), Message(6, "assistant", "you're welcome")]
+    window, _ = select_window(msgs, recent_messages=5, token_budget=10_000, split_tool_pairs=True)
+    assert window[0].kind == "tool_result"
+
+
+def test_compacted_tool_result_keeps_its_pairing():
+    result = tool_turn(1)[2]
+    api = to_api_message(result, compact_tool_results=True)
+    (block,) = api["content"]
+    assert block["tool_use_id"] == "toolu_1" and block["type"] == "tool_result"
+    assert "removed from the history" in block["content"]
+    assert to_api_message(result, compact_tool_results=False)["content"] == result.blocks
