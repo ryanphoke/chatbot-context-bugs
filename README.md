@@ -1,0 +1,223 @@
+# AI Chatbot Context & Memory: Common Bugs and How to Test for Them
+
+When users say a chat assistant "ignores what I just said", "forgot what we agreed", or "mentioned someone else's details", the model is rarely the problem. The usual cause is the code that decides **what the model is sent**. This project is a small, production-shaped chatbot built to show those bugs. It has:
+
+- **A FastAPI chat service** that stores every conversation in PostgreSQL, one thread per session.
+- **Context building** that sends the last N messages within a token budget, plus a running summary of everything older.
+- **A `facts` table** the assistant reads on every turn, so an edit shows up on the very next reply.
+- **A "bug zoo"**: seven real-world context bugs, each behind a switch (`BUG_MODES=...`).
+- **Tests that catch each bug.** The fixed version passes all 29 tests. Turning on any bug makes its dedicated test fail, with a message that describes what the user would experience.
+
+Stack: FastAPI · PostgreSQL (asyncpg) · Claude API (`anthropic` SDK) · pytest. In tests, Claude is replaced by a fake that **records exactly what it was sent**, so the suite is fast, free and deterministic.
+
+---
+
+## Results
+
+![Bug zoo results: each bug is caught by the test written for it](docs/bug-zoo-results.png)
+
+`python scripts/bug_zoo.py --write` runs the full suite once with no bugs and once per bug (`python scripts/render_results_image.py` then redraws the image above):
+
+| Test (bug it targets) | fixed | trim_newest | stale_session_cache | write_read_race | shared_memory | stale_facts_cache | summary_gap | concurrent_turns |
+|---|---|---|---|---|---|---|---|---|
+| `test_trimming_keeps_newest_turns` | pass | **CAUGHT** | pass | pass | pass | pass | fail | pass |
+| `test_session_cache_sees_turns_written_by_other_workers` | pass | pass | **CAUGHT** | pass | pass | pass | pass | pass |
+| `test_follow_up_message_sees_previous_turn` | pass | pass | pass | **CAUGHT** | pass | pass | pass | pass |
+| `test_users_never_see_each_others_facts` | pass | pass | pass | pass | **CAUGHT** | pass | pass | pass |
+| `test_fact_updates_apply_on_the_very_next_turn` | pass | pass | pass | pass | pass | **CAUGHT** | pass | pass |
+| `test_every_turn_is_in_the_window_or_the_summary` | pass | pass | pass | pass | pass | pass | **CAUGHT** | pass |
+| `test_messages_sent_at_once_are_answered_one_after_the_other` | pass | pass | pass | fail | pass | pass | pass | **CAUGHT** |
+
+| Mode | Passed | Failed |
+|---|---|---|
+| fixed | 29 | 0 |
+| trim_newest | 28 | 1 |
+| stale_session_cache | 28 | 1 |
+| write_read_race | 27 | 2 |
+| shared_memory | 28 | 1 |
+| stale_facts_cache | 27 | 2 |
+| summary_gap | 26 | 3 |
+| concurrent_turns | 28 | 1 |
+
+**CAUGHT** means the test written for that bug failed. *fail* means another test noticed it too, because bugs that lose turns have overlapping symptoms. The full generated report, with every failure message, is in [docs/bug-zoo-results.md](docs/bug-zoo-results.md). The raw pytest output for each mode is in [docs/pytest-output/](docs/pytest-output/).
+
+---
+
+## How context is built (the correct version)
+
+On every `POST /chat` ([app/context.py](app/context.py)):
+
+0. The request takes the session's **lock**, so turns in one conversation are handled one at a time, across all workers. Steps 1–6 happen while it is held.
+1. **Facts** for the user are read from the `facts` table. They are not cached.
+2. **History** for the session is loaded. The process may cache it, but every read checks the thread's version in the database first.
+3. Messages not yet covered by the running summary are split into a **window** and an **overflow**. The window is the newest *N* messages, trimmed **from the oldest end** until it fits the token budget, and it always starts on a user message. The overflow is everything older.
+4. The overflow is **summarized before it leaves the window**. The summary's watermark (`summarized_through`) moves to the last message that was actually summarized, and no further.
+5. Claude receives: instructions + `<user_facts>` + `<conversation_summary>` in the system prompt, then the window, then the new user message.
+6. The user message and the reply are written **in one transaction**, and the request waits for the commit before responding.
+
+The invariant that ties it together: **every earlier turn is either in the window verbatim or in the summary.** Several of the tests below check exactly that.
+
+---
+
+## The bug zoo
+
+Each bug is a few lines in the real code path, guarded by `settings.has(Bug.X)`. Search the code for `BUG:` to find them.
+
+### 1. Trimming the newest messages instead of the oldest: `trim_newest`
+
+**Symptom.** In long conversations the assistant answers something from much earlier, or asks a question the user just answered. *"I literally just told you that."* It only shows up once a conversation exceeds the token budget, so short manual tests look fine.
+
+**Cause.** When the window is over budget, the code slices the wrong end: `window[:-2]` instead of dropping from the front. The new user message is appended after trimming, so the request still looks valid. It just carries the oldest exchange instead of the latest.
+
+**Fix.** Trim from the oldest end, re-align to start on a user message, and send what was trimmed to the summary ([`select_window`](app/context.py)).
+
+**Test.** `test_trimming_keeps_newest_turns` sends four ~100-token turns with a budget that fits one exchange. On turn 5 it asserts that turn 4 is in the messages sent to Claude, and that turns 1–3 are reachable through the summary.
+
+> The previous turn (turn-4) was not in the messages sent to Claude. Verbatim window contained: ['[turn-1]', '(ack #1)', 'What did']. The budget trim dropped the newest exchange instead of the oldest.
+
+### 2. Stale cache of session state: `stale_session_cache`
+
+**Symptom.** With more than one server worker, the assistant sometimes "forgets" the previous message, then remembers it a turn later. Users see it as random, because it depends on which worker the load balancer picked. It never happens on a single-process dev server.
+
+**Cause.** Each process caches a thread's messages and appends its own writes to the cache ("write-through"), then trusts it forever. Turns written by another worker never reach this worker's copy.
+
+**Fix.** Treat the cache as a hint. Before using a cached entry, check the thread's version in the database (message count and newest id, one indexed query), and drop the entry on write ([app/memory.py](app/memory.py)). Count is part of the version because sequence ids are assigned at insert, not commit: a slow transaction can commit a message with an id *lower* than the current max, so max id alone can miss it.
+
+**Test.** `test_session_cache_sees_turns_written_by_other_workers` runs two app instances against the same database. Turn 1 goes to worker A, turn 2 to worker B ("actually it's order 9902"), turn 3 to worker A. It asserts that worker A's context for turn 3 includes turn 2.
+
+> Worker A built turn 3's context from its cached copy of the thread and never saw turn 2, which worker B had already committed. Claude will answer about order 4417.
+
+### 3. Race between the database write and the next read: `write_read_race`
+
+**Symptom.** A quick follow-up ("make that two tickets", "and the other one?") gets an answer with no idea what it refers to. It happens mostly to fast typers and on retries. Sometimes a turn is missing from the history entirely.
+
+**Cause.** To make responses faster, the turn is saved with fire-and-forget `asyncio.create_task(...)` and the reply goes out before the commit. The next request can read the history before that write lands. Under real load the gap is the commit time: a busy database, a network hop, or a replica that lags the primary.
+
+**Fix.** Await the commit before responding. The user message and the reply are written in one transaction, so a turn is never half-saved. If the commit is genuinely slow, stream the reply to the user, but don't acknowledge the turn as done until it's durable.
+
+**Test.** `test_follow_up_message_sees_previous_turn` sets a 300 ms commit latency (a busy database or a network hop), sends turn 2 the moment turn 1's reply arrives, and asserts that turn 1 is in turn 2's context. It then waits and checks that all four messages were stored.
+
+> Turn 2 was built before turn 1 was committed. The reply was returned before its write finished, so Claude received 'Make that two tickets' with no booking to apply it to.
+
+This mode also fails the `concurrent_turns` test: a per-session lock does not help if the write finishes after the lock is released.
+
+### 4. A memory object shared across users: `shared_memory`
+
+**Symptom.** A user is greeted by someone else's name, or the assistant "knows" an address the user never gave. This is the most serious bug here: it is a **data leak between customers**.
+
+**Cause.** The "create the agent once at startup" pattern. One `WorkingMemory` instance lives on the app, and each turn does `memory.facts.update(user_facts)`. `dict.update` never removes keys, so Alice's `home_address` is still there when Bob's request comes in. The same thing happens with module-level lists, class attributes, and mutable default arguments.
+
+**Fix.** Per-request state is created per request (`Runtime.memory_for_request`). Anything shared across requests holds only immutable configuration.
+
+**Test.** `test_users_never_see_each_others_facts` stores facts for Alice (name, address) and Bob (favourite colour), lets Alice chat, then Bob. It asserts that Bob's system prompt contains his own fact and none of Alice's.
+
+> Bob's system prompt contains Alice's personal data. The working-memory object is shared across requests, so facts merged in for Alice were still there for Bob.
+
+### 5. Stale facts cache: `stale_facts_cache`
+
+**Symptom.** *"I updated my address in settings, but the bot still says it's shipping to the old one."* The change "takes effect" minutes later, so it's hard to reproduce once support looks into it.
+
+**Cause.** Facts are kept in an in-process TTL cache to save a query per turn. Nothing invalidates it when the facts change, whether through this API, an admin panel, a CRM sync, or another worker.
+
+**Fix.** Read facts from the database on every turn. It's one indexed query on a small table, and freshness is the whole point of the table. If it ever needs caching, invalidate on write and version-check the way the session cache does.
+
+**Tests.** `test_fact_updates_apply_on_the_very_next_turn` changes the address through the API between two turns. `test_facts_written_directly_to_the_db_are_used` (general suite) writes a fact straight into the table, as an external system would.
+
+> The user updated their shipping address but Claude was still given the old one. Facts in the prompt: '- shipping_address: OLD: 5 Elm St, Springfield'
+
+### 6. Summary watermark skipping turns: `summary_gap`
+
+**Symptom.** Once a conversation is long enough to need summarizing, the assistant remembers the very beginning (from the summary) and the last exchange, but **not the middle**. *"We just went over this three messages ago."*
+
+**Cause.** After summarizing the overflow, the code marks the thread as summarized "up to the newest message" (`unsummarized[-1].id`) instead of up to the last message actually summarized (`overflow[-1].id`). The messages still in the window are now excluded from the window *and* missing from the summary.
+
+**Fix.** Advance the watermark only past what was summarized. The schema states this as an invariant ([app/schema.sql](app/schema.sql)).
+
+**Test.** `test_every_turn_is_in_the_window_or_the_summary` uses a 4-message window and sends 8 turns. After **each** turn it asserts that every earlier turn appears in the window or the summary. The fake summarizer copies messages verbatim, so "is it in the summary" becomes a substring check.
+
+> On turn 5, earlier turns [2, 3] were in neither the recent window nor the running summary: they silently fell out of context.
+
+### 7. Two messages to one session at the same moment: `concurrent_turns`
+
+**Symptom.** The user sends two messages in quick succession ("My order is 4417", then "please cancel it"), double-clicks Send, or retries while the first request is still running. They get two replies that ignore each other: the second says *"Which order would you like to cancel?"* It also happens with two open tabs, and it gets more frequent as Claude's replies get longer, because the overlap is as long as the model call.
+
+**Cause.** Nothing stops two requests for the same session from running at once. Both load the history before either has saved its turn, so each request is built without the other. Every individual step is correct, which makes this one hard to spot in code review.
+
+**Fix.** One turn at a time per session. The request takes a PostgreSQL advisory lock on the session (`pg_advisory_xact_lock(namespace, hashtext(session_id))`) and holds it while it builds the context, calls Claude and commits the turn ([`Store.session_lock`](app/store.py)). A message that arrives meanwhile waits, then sees the finished turn. Details that matter:
+- **The lock lives in the database, not in the process.** An `asyncio.Lock` per session passes a single-worker test and fails in production, so this test uses two workers.
+- **It is transaction-scoped**, so it is released on success, on error, and by PostgreSQL if the connection drops.
+- **Lock connections come from their own pool.** If they came from the main pool, ten concurrent chats could each hold a lock connection and wait forever for a second one.
+- The cost is that a connection stays checked out for the length of a Claude call. That is fine at this scale. At high volume, keep the same rule (one turn at a time per session) with a lock row plus a lease, or a per-session queue.
+- For exact duplicates (a network retry of the *same* message), add an idempotency key on top so the retry returns the first reply instead of producing a second one.
+
+**Test.** `test_messages_sent_at_once_are_answered_one_after_the_other` sends two messages concurrently to the same session through **two different workers**, with Claude taking 300 ms to reply. It asserts that whichever request ran second saw the other message, and that the stored thread alternates user/assistant correctly.
+
+> Two messages sent to the same session at the same moment were answered in parallel, each without seeing the other. Claude was asked to 'cancel it' with no order number in context, and the user got two replies that ignore each other.
+
+---
+
+## Running it
+
+```bash
+docker compose up -d                      # PostgreSQL 16 on localhost:5434
+python -m venv .venv && .venv/Scripts/activate   # (macOS/Linux: source .venv/bin/activate)
+pip install -r requirements.txt
+
+pytest                                    # fixed version: 29 passed
+BUG_MODES=summary_gap pytest              # one bug on: its test fails
+python scripts/bug_zoo.py --write         # every mode, regenerates docs/
+```
+
+On Windows PowerShell, set the variable first: `$env:BUG_MODES="summary_gap"; pytest`.
+
+### With the real Claude API
+
+```bash
+ant auth login        # or set ANTHROPIC_API_KEY
+uvicorn app.main:app --reload
+```
+
+```bash
+curl -X PUT localhost:8000/users/sam/facts/name -H 'content-type: application/json' -d '{"value":"Sam"}'
+curl -X POST localhost:8000/chat -H 'content-type: application/json' \
+     -d '{"session_id":"s1","user_id":"sam","message":"Hi! What is my name?"}'
+```
+
+Each response includes a `context` block (message ids in the window, summary watermark, facts used, estimated tokens), so you can watch the context change turn by turn. Start the server with `BUG_MODES=shared_memory` (or any other mode) to see a bug live.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /chat` | `{session_id, user_id, message}` → reply + context info. A session is bound to its first user; others get 403. |
+| `GET /sessions/{id}/messages` | Stored thread |
+| `GET /users/{id}/facts` · `PUT`/`DELETE /users/{id}/facts/{key}` | Facts the assistant reads every turn |
+
+Settings (environment variables): `DATABASE_URL`, `CLAUDE_MODEL` (default `claude-opus-5-5`), `RECENT_MESSAGES` (default 10), `HISTORY_TOKEN_BUDGET` (default 2000), `BUG_MODES` (comma separated, or `all`).
+
+---
+
+## Project layout
+
+```
+app/
+  main.py      FastAPI app, chat endpoint, facts API, the write path
+  context.py   window selection, running summary, system prompt, WorkingMemory
+  memory.py    session history cache and facts reader (correct + buggy variants)
+  store.py     PostgreSQL access (plain SQL, asyncpg) and the per-session lock
+  llm.py       Claude client wrapper
+  config.py    settings and the Bug enum
+  schema.sql   sessions, messages, session_summaries, facts
+tests/
+  test_bug_zoo.py   one test per bug
+  test_api.py       chat, storage, isolation, summaries, budget, facts
+  test_context.py   window selection unit tests
+  test_llm.py       Claude wrapper with the SDK mocked
+  fakes.py          recording fake for Claude
+scripts/bug_zoo.py  runs every mode and writes docs/
+scripts/render_results_image.py  draws docs/bug-zoo-results.png
+```
+
+## Notes and limits
+
+- Token counts use a simple estimate (~4 characters per token). That is enough for budgeting a window. Use the API's token-counting endpoint if you need exact numbers.
+- Tests run against a real PostgreSQL, not SQLite or mocks. Several of these bugs depend on real transactions and on several processes sharing one database.
+- `ensure_session` uses `INSERT ... ON CONFLICT DO NOTHING` and then a plain read. A no-op `DO UPDATE` would rewrite the session row on every turn, and its row lock waits on any in-flight message insert for that session (the foreign key holds a key-share lock on the row). That serializes requests by accident and can hide real races such as `write_read_race`.

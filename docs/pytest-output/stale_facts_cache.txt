@@ -1,0 +1,41 @@
+$ BUG_MODES=stale_facts_cache pytest -vv --tb=no -rf
+
+======================================= test session starts =======================================
+bug modes: stale_facts_cache
+testpaths: tests
+collecting ... collected 29 items
+
+tests/test_api.py::test_chat_stores_both_messages_of_a_turn PASSED
+tests/test_api.py::test_previous_turns_are_sent_in_order PASSED
+tests/test_api.py::test_sessions_do_not_share_history PASSED
+tests/test_api.py::test_session_cannot_be_used_by_another_user PASSED
+tests/test_api.py::test_old_turns_move_into_the_summary PASSED
+tests/test_api.py::test_summary_is_not_recomputed_for_already_summarized_turns PASSED
+tests/test_api.py::test_context_respects_token_budget PASSED
+tests/test_api.py::test_facts_crud PASSED
+tests/test_api.py::test_facts_written_directly_to_the_db_are_used FAILED
+tests/test_bug_zoo.py::test_trimming_keeps_newest_turns PASSED
+tests/test_bug_zoo.py::test_session_cache_sees_turns_written_by_other_workers PASSED
+tests/test_bug_zoo.py::test_follow_up_message_sees_previous_turn PASSED
+tests/test_bug_zoo.py::test_users_never_see_each_others_facts PASSED
+tests/test_bug_zoo.py::test_fact_updates_apply_on_the_very_next_turn FAILED
+tests/test_bug_zoo.py::test_every_turn_is_in_the_window_or_the_summary PASSED
+tests/test_bug_zoo.py::test_messages_sent_at_once_are_answered_one_after_the_other PASSED
+tests/test_context.py::test_window_is_last_n_messages_when_under_budget PASSED
+tests/test_context.py::test_window_never_starts_with_an_assistant_message PASSED
+tests/test_context.py::test_window_and_overflow_partition_the_history PASSED
+tests/test_context.py::test_over_budget_drops_oldest_first PASSED
+tests/test_context.py::test_trim_newest_bug_drops_the_newest PASSED
+tests/test_context.py::test_empty_history PASSED
+tests/test_context.py::test_system_prompt_contains_facts_and_summary PASSED
+tests/test_context.py::test_system_prompt_without_summary_or_facts PASSED
+tests/test_context.py::test_estimate_tokens_grows_with_length PASSED
+tests/test_llm.py::test_reply_sends_system_and_messages_and_returns_text PASSED
+tests/test_llm.py::test_summarize_includes_previous_summary_and_new_messages PASSED
+tests/test_llm.py::test_refusal_is_raised_not_returned_as_text PASSED
+tests/test_llm.py::test_missing_credentials_become_a_clear_error PASSED
+
+===================================== short test summary info =====================================
+FAILED tests/test_api.py::test_facts_written_directly_to_the_db_are_used - AssertionError: assert '- plan: enterprise' in 'You are a helpful assistant in an ongoing conversation. The facts in <user_facts> are the current, authoritative record for this user and override anything said earlier in the conversation. <conver ...
+FAILED tests/test_bug_zoo.py::test_fact_updates_apply_on_the_very_next_turn - AssertionError: The user updated their shipping address but Claude was still given the old one. Facts in the prompt: '- shipping_address: OLD: 5 Elm St, Springfield'
+================================== 2 failed, 27 passed in 3.87s ===================================

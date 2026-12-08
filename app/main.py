@@ -1,0 +1,196 @@
+"""FastAPI app: chat endpoint, conversation storage, facts API.
+
+Run:  uvicorn app.main:app --reload
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager, nullcontext
+
+import anthropic
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from .config import Bug, Settings
+from .context import LLM, ContextBuilder, WorkingMemory
+from .llm import AnthropicLLM, ClaudeNotConfigured, ClaudeRefusal
+from .memory import FactsReader, SessionHistoryCache
+from .store import SessionOwnershipError, Store
+
+log = logging.getLogger("agent_demo")
+
+
+class ChatRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=200)
+    user_id: str = Field(min_length=1, max_length=200)
+    message: str = Field(min_length=1)
+
+
+class ContextInfo(BaseModel):
+    window_message_ids: list[int]
+    summarized_through: int
+    summary_chars: int
+    facts_used: dict[str, str]
+    estimated_tokens: int
+
+
+class ChatResponse(BaseModel):
+    session_id: str
+    reply: str
+    context: ContextInfo
+
+
+class FactValue(BaseModel):
+    value: str = Field(min_length=1)
+
+
+class Runtime:
+    """Everything the endpoints share. One per app instance (= one per worker)."""
+
+    def __init__(self, settings: Settings, llm: LLM | None = None):
+        self.settings = settings
+        self._llm = llm
+        self.store: Store | None = None
+        self.builder: ContextBuilder | None = None
+        self.history: SessionHistoryCache | None = None
+        self.shared_memory = WorkingMemory()  # only used by the SHARED_MEMORY bug
+        self.pending_writes: set[asyncio.Task] = set()
+
+    async def start(self) -> None:
+        s = self.settings
+        if s.bugs:
+            log.warning("BUG ZOO ACTIVE: %s", ", ".join(sorted(b.value for b in s.bugs)))
+        if self._llm is None:
+            self._llm = AnthropicLLM(model=s.model)
+        self.store = await Store.connect(s.database_url, write_latency_s=s.write_latency_s)
+        self.history = SessionHistoryCache(self.store, trust_blindly=s.has(Bug.STALE_SESSION_CACHE))
+        facts = FactsReader(
+            self.store, cache_ttl_s=s.facts_cache_ttl_s if s.has(Bug.STALE_FACTS_CACHE) else None
+        )
+        self.builder = ContextBuilder(s, self.store, self._llm, self.history, facts)
+
+    async def stop(self) -> None:
+        if self.pending_writes:
+            await asyncio.gather(*self.pending_writes, return_exceptions=True)
+        if self.store:
+            await self.store.close()
+
+    @property
+    def llm(self) -> LLM:
+        assert self._llm is not None
+        return self._llm
+
+    def memory_for_request(self) -> WorkingMemory:
+        if self.settings.has(Bug.SHARED_MEMORY):
+            return self.shared_memory  # BUG: one object for every user and session
+        return WorkingMemory()
+
+    def turn_lock(self, session_id: str):
+        assert self.store
+        if self.settings.has(Bug.CONCURRENT_TURNS):
+            # BUG: no per-session lock. Two messages sent at the same moment
+            # (double-click, retry, two tabs) both build their context before
+            # either is saved, so each is answered as if the other never happened.
+            return nullcontext()
+        return self.store.session_lock(session_id)
+
+    async def persist_turn(self, session_id: str, user_text: str, reply: str) -> None:
+        assert self.store and self.history
+        new_messages = await self.store.append_turn(session_id, user_text, reply)
+        self.history.on_write(session_id, new_messages)
+
+
+def create_app(settings: Settings | None = None, llm: LLM | None = None) -> FastAPI:
+    runtime = Runtime(settings or Settings.from_env(), llm)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        await runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.stop()
+
+    app = FastAPI(title="Agent memory/context demo", lifespan=lifespan)
+    app.state.runtime = runtime
+
+    @app.get("/health")
+    async def health() -> dict:
+        return {"ok": True, "bugs": sorted(b.value for b in runtime.settings.bugs)}
+
+    @app.post("/chat", response_model=ChatResponse)
+    async def chat(req: ChatRequest) -> ChatResponse:
+        assert runtime.store and runtime.builder
+        try:
+            await runtime.store.ensure_session(req.session_id, req.user_id)
+        except SessionOwnershipError:
+            raise HTTPException(403, "This session belongs to a different user.")
+
+        # One turn at a time per session: build the context, call Claude and
+        # commit the turn while holding the session's lock, so a message sent
+        # meanwhile waits and then sees this turn.
+        async with runtime.turn_lock(req.session_id):
+            memory = runtime.memory_for_request()
+            try:
+                ctx = await runtime.builder.build(req.session_id, req.user_id, req.message, memory)
+                reply = await runtime.llm.reply(ctx.system, ctx.messages)
+            except ClaudeRefusal as exc:
+                raise HTTPException(422, str(exc))
+            except ClaudeNotConfigured as exc:
+                raise HTTPException(503, str(exc))
+            except anthropic.APIStatusError as exc:
+                log.error("Claude API error %s: %s", exc.status_code, exc.message)
+                raise HTTPException(502, "The language model request failed. Nothing was saved; please retry.")
+            except anthropic.APIConnectionError:
+                raise HTTPException(503, "Could not reach the language model. Nothing was saved; please retry.")
+
+            if runtime.settings.has(Bug.WRITE_READ_RACE):
+                # BUG: "don't make the user wait for the DB". The response goes out
+                # before the turn is committed, so a fast follow-up message builds
+                # its context from a history that doesn't contain this turn yet.
+                task = asyncio.create_task(runtime.persist_turn(req.session_id, req.message, reply))
+                runtime.pending_writes.add(task)
+                task.add_done_callback(runtime.pending_writes.discard)
+            else:
+                await runtime.persist_turn(req.session_id, req.message, reply)
+
+        return ChatResponse(
+            session_id=req.session_id,
+            reply=reply,
+            context=ContextInfo(
+                window_message_ids=ctx.window_ids,
+                summarized_through=ctx.summary.summarized_through,
+                summary_chars=len(ctx.summary.summary),
+                facts_used=ctx.facts,
+                estimated_tokens=ctx.estimated_tokens,
+            ),
+        )
+
+    @app.get("/sessions/{session_id}/messages")
+    async def get_messages(session_id: str) -> list[dict]:
+        assert runtime.store
+        return [m.__dict__ for m in await runtime.store.list_messages(session_id)]
+
+    @app.get("/users/{user_id}/facts")
+    async def get_facts(user_id: str) -> dict[str, str]:
+        assert runtime.store
+        return await runtime.store.get_facts(user_id)
+
+    @app.put("/users/{user_id}/facts/{key}")
+    async def put_fact(user_id: str, key: str, body: FactValue) -> dict:
+        assert runtime.store
+        await runtime.store.upsert_fact(user_id, key, body.value)
+        return {"user_id": user_id, "key": key, "value": body.value}
+
+    @app.delete("/users/{user_id}/facts/{key}", status_code=204)
+    async def delete_fact(user_id: str, key: str) -> None:
+        assert runtime.store
+        if not await runtime.store.delete_fact(user_id, key):
+            raise HTTPException(404, "No such fact.")
+
+    return app
+
+
+app = create_app()
