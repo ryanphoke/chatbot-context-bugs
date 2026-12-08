@@ -132,15 +132,6 @@ class Store:
             )
         return [_message(r) for r in rows]
 
-    async def latest_message_id(self, session_id: str) -> int:
-        """Cheap 'version' of a thread: the id of its newest message (0 if empty)."""
-        async with self.pool.acquire() as conn:
-            value = await conn.fetchval(
-                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id = $1",
-                session_id,
-            )
-        return int(value)
-
     async def append_turn(self, session_id: str, messages: list[NewMessage]) -> list[Message]:
         """Persist every message of one turn in ONE transaction.
 
