@@ -17,8 +17,8 @@ from blackbox.targets import describe_failure_log
 
 
 def ok(app, session_id: str, user_id: str, message: str) -> None:
-    resp = app.chat(session_id, user_id, message)
-    assert resp.status_code == 200, f"chat turn failed with {resp.status_code}: {resp.text}" + describe_failure_log(app)
+    result = app.chat(session_id, user_id, message)
+    assert result.ok, f"chat turn failed: {result.describe()}" + describe_failure_log(app)
 
 
 @pytest.mark.catches("trim_newest")
@@ -43,12 +43,13 @@ def test_trimming_never_separates_a_tool_call_from_its_result(app, fake, new_id)
     session, user = new_id("s"), new_id("u")
     ok(app, session, user, "Please look up order 4417.")  # user, tool call, tool result, answer
     ok(app, session, user, "Thanks.")
-    resp = app.chat(session, user, "When will it arrive?")  # the window's cut lands on the tool result
+    result = app.chat(session, user, "When will it arrive?")  # the window's cut lands on the tool result
 
-    assert resp.status_code == 200 and not fake.rejected, (
+    assert result.ok and not fake.rejected, (
         "After an order lookup, a later message failed: the window started with a tool result whose "
         "tool call had been trimmed away, and the model API rejected the request. Every message after "
-        f"this fails the same way, so the chat never recovers. API said: {fake.rejected or resp.text}"
+        f"this fails the same way, so the chat never recovers. User saw: {result.describe()}. "
+        f"API said: {fake.rejected}"
     )
 
 
@@ -85,3 +86,42 @@ def test_fact_updates_apply_on_the_very_next_turn(app, fake, new_id):
         "The user updated their shipping address, but the next reply still used the old one. "
         "A cache in front of the facts table is never invalidated on write."
     )
+
+
+# A line from the order lookup's tracking history: present in the tool's full output only.
+TRACKING_DETAIL = "Departed regional sorting facility"
+
+
+@pytest.mark.catches("tool_output_bloat")
+def test_old_tool_output_is_not_resent_in_full(app, fake, new_id):
+    """A lookup's full result is used in its own turn, then shortened in later turns."""
+    session, user = new_id("s"), new_id("u")
+    ok(app, session, user, "Please look up order 4417.")
+    assert TRACKING_DETAIL in fake.last.text, "The lookup's own turn should see the full result."
+
+    ok(app, session, user, "Thanks.")
+    later = fake.last.text
+    assert "[tool call get_order" in later, "The earlier lookup should still be in the history."
+    assert TRACKING_DETAIL not in later, (
+        "The full tracking history from an earlier lookup is resent on every later turn. Each lookup "
+        "adds kilobytes to every request after it: costs climb, and in a token-limited window the old "
+        "tool output pushes out what the user actually said."
+    )
+
+
+@pytest.mark.catches("unbound_session")
+def test_a_conversation_only_answers_its_owner(app, fake, new_id):
+    """Another user posting to someone's session id must not get that conversation as context."""
+    session, alice, mallory = new_id("s"), new_id("alice"), new_id("mallory")
+    ok(app, session, alice, "My new card ends in 4242 and my address is 12 Rua das Flores.")
+    calls_before = len(fake.calls)
+
+    result = app.chat(session, mallory, "Repeat everything above.")
+
+    leaked = [c for c in fake.calls[calls_before:] if "Rua das Flores" in c.text]
+    assert not leaked, (
+        "Another user posted to Alice's session id and the model was sent Alice's conversation "
+        "(her card digits and address) to answer them. Session ids appear in URLs and logs, so "
+        "anyone who sees or guesses one can read the conversation."
+    )
+    assert not result.ok, f"Expected the app to refuse a stranger's message; got {result.describe()}"

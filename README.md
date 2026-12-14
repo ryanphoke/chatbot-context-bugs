@@ -29,7 +29,7 @@ When users say a chat assistant "ignores what I just said", "forgot what we agre
 - **A "bug zoo"**: nine real-world context bugs, each behind a switch (`BUG_MODES=...`).
 - **Tests that catch each bug.** The fixed version passes all 45 tests (39 for the app, 6 for the LangGraph example). Turning on any bug makes its dedicated test fail, with a message that describes what the user would experience.
 - **The same bugs in LangGraph** ([examples/langgraph](examples/langgraph)), for teams on LangChain.
-- **Four of the bugs in TypeScript** ([examples/nextjs](examples/nextjs)): a Next.js + Vercel AI SDK chatbot, caught by black-box tests that talk to it only over HTTP.
+- **Six bugs in TypeScript** ([examples/nextjs](examples/nextjs)): a streaming Next.js + Vercel AI SDK chatbot on OpenAI or Claude, caught by black-box tests that talk to it only over HTTP.
 - **A fake model server** ([fake_llm](fake_llm)) that speaks the OpenAI and Anthropic APIs, records every request and rejects malformed ones the way the real APIs do. Any app, in any language, can point its SDK at it.
 - **A real-model demo** that runs each scenario against Claude, fixed and buggy, and saves the transcripts.
 
@@ -263,7 +263,7 @@ shared_thread: Bob's request contained Alice's address
 
 ## The same bugs in TypeScript (Next.js + Vercel AI SDK)
 
-[`examples/nextjs`](examples/nextjs) is a small Next.js chatbot built on the Vercel AI SDK (`generateText` with a `get_order` tool), with SQLite for history and per-user facts. It carries four of the bugs, each behind the same `BUG_MODES` switch:
+[`examples/nextjs`](examples/nextjs) is a Next.js chatbot built the way most TypeScript AI apps are: `streamText` in a route handler, `useChat` on the page, a `get_order` tool, and OpenAI or Claude as the model. History, facts and session ownership are stored in SQLite. It has six bugs, each behind the same `BUG_MODES` switch:
 
 | Bug | The buggy code | The fix |
 |---|---|---|
@@ -271,8 +271,10 @@ shared_thread: Bob's request contained Alice's address
 | `split_tool_pair` | the window can start on a `tool` message | start the window at the first `user` message |
 | `shared_memory` | a module-level `memory` object reused by every request | a new object per request |
 | `stale_facts_cache` | a `Map` cache of facts with a 60-second TTL, never cleared on write | read facts on every turn |
+| `tool_output_bloat` | earlier tool results resent in full every turn | replace them with a short note; the tool can be called again |
+| `unbound_session` | any user can post to any session id | the first user to post owns the session; others get 403 |
 
-**It is tested from outside, the way a client's app would be.** The tests in [`blackbox/`](blackbox) never import the app. They start it with its model SDK pointed at [`fake_llm`](fake_llm), a local server that speaks the OpenAI and Anthropic APIs. Then they chat with the app over HTTP and check what it sent the model. Because nothing depends on the app's language, the same tests work against any stack that can point its SDK at a different base URL. That covers Python, TypeScript, Go and others.
+**It is tested from outside, the way a client's app would be.** The tests in [`blackbox/`](blackbox) never import the app. They start it with its model SDK pointed at [`fake_llm`](fake_llm), a local server that speaks the OpenAI and Anthropic APIs, streaming included. They chat with the app over HTTP, read each streamed reply to the end, and check what the app sent the model. Nothing depends on the app's language, so the same tests work on any stack that can point its SDK at a different base URL. That covers Python, TypeScript, Go and others.
 
 | Test | Catches |
 |---|---|
@@ -280,14 +282,26 @@ shared_thread: Bob's request contained Alice's address
 | `test_trimming_never_separates_a_tool_call_from_its_result` | `split_tool_pair` |
 | `test_users_never_see_each_others_facts` | `shared_memory` |
 | `test_fact_updates_apply_on_the_very_next_turn` | `stale_facts_cache` |
+| `test_old_tool_output_is_not_resent_in_full` | `tool_output_bloat` |
+| `test_a_conversation_only_answers_its_owner` | `unbound_session` |
 
 ```bash
 cd examples/nextjs && npm ci && npm test && npm run build && cd ../..
-pytest blackbox                    # fixed version: 4 passed
-python -m blackbox.run_matrix      # fixed + each bug; writes the table below with --write
+pytest blackbox                    # fixed version on OpenAI: 6 passed
+TARGET=nextjs-anthropic pytest blackbox
+python -m blackbox.run_matrix      # both providers, fixed + each bug; --write saves the tables
 ```
 
-Result ([docs/blackbox_results.md](docs/blackbox_results.md)): the fixed app passes all four tests, and each bug fails only the test written for it.
+Result ([docs/blackbox_results.md](docs/blackbox_results.md)): on both providers, the fixed app passes all six tests, and each bug fails only the test written for it.
+
+**Against the real Claude API** ([docs/transcripts/nextjs](docs/transcripts/nextjs), generated by `scripts/real_model_demo_nextjs.py`):
+
+```
+shared_memory:      Bob asks for "the name and address you have for me" and gets Alice's address
+unbound_session:    another user posts to Alice's session id and is read back her card digits and address
+split_tool_pair:    after an order lookup, every later message fails with an error
+tool_output_bloat:  by the 5th message the buggy app sends 3,546 input tokens; the fixed one sends 1,996
+```
 
 ---
 
@@ -351,7 +365,7 @@ tests/
   test_llm.py       Claude wrapper with the SDK mocked
   fakes.py          recording fake for Claude that validates requests like the API
 examples/langgraph/ the LangGraph agent and its bug checks
-examples/nextjs/   Next.js + Vercel AI SDK chatbot with four of the bugs
+examples/nextjs/   Next.js + Vercel AI SDK chatbot with six bugs
 fake_llm/          fake OpenAI/Anthropic server that records what it was sent
 blackbox/          HTTP-only tests that work against an app in any language
   run_matrix.py      fixed + each bug, writes docs/blackbox_results.md
@@ -359,6 +373,7 @@ scripts/
   bug_zoo.py               runs every mode and writes docs/
   render_results_image.py  draws docs/bug-zoo-results.png
   real_model_demo.py       fixed vs buggy transcripts from the real API
+  real_model_demo_nextjs.py  the same for the Next.js app
 .github/workflows/ci.yml   lint, types, the full bug zoo, the TypeScript black-box matrix, Docker build
 ```
 

@@ -88,9 +88,20 @@ def test_openai_stream(fake):
     events = [line[6:] for line in resp.text.splitlines() if line.startswith("data: ")]
     assert events[-1] == "[DONE]"
     chunks = [json.loads(e) for e in events[:-1]]
-    assert chunks[0]["choices"][0]["delta"]["content"] == "(ack #1)"
-    assert chunks[1]["choices"][0]["finish_reason"] == "stop"
+    text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
+    assert text == "(ack #1)"
+    assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
     assert "usage" in chunks[-1]
+
+
+def test_openai_stream_sends_text_word_by_word_then_tool_call(fake):
+    resp = openai_chat(fake, [{"role": "user", "content": "Please look up order 4417."}], stream=True)
+    chunks = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: {")]
+    deltas = [c["choices"][0]["delta"] for c in chunks]
+    assert [d["content"] for d in deltas if d.get("content")] == ["Let ", "me ", "check ", "that ", "order."]
+    call = next(d["tool_calls"][0] for d in deltas if "tool_calls" in d)
+    assert json.loads(call["function"]["arguments"]) == {"order_id": "4417"}
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
 
 
 async def test_anthropic_sdk_round_trip(fake):
@@ -106,6 +117,29 @@ async def test_anthropic_sdk_round_trip(fake):
     assert tool_use.input == {"order_id": "9902"}
     assert fake.last.api == "anthropic"
     assert fake.last.system == "Known facts: none"
+
+
+async def test_anthropic_sdk_stream(fake):
+    client = anthropic.AsyncAnthropic(base_url=fake.url, api_key="test")
+    async with client.messages.stream(
+        model="claude-test",
+        max_tokens=100,
+        messages=[{"role": "user", "content": "Please look up order 9902."}],
+    ) as stream:
+        pieces = [text async for text in stream.text_stream]
+        final = await stream.get_final_message()
+    assert pieces == ["Let ", "me ", "check ", "that ", "order."]
+    assert final.stop_reason == "tool_use"
+    tool_use = next(b for b in final.content if b.type == "tool_use")
+    assert tool_use.input == {"order_id": "9902"}
+
+
+async def test_anthropic_sdk_stream_sees_400_for_orphan_tool_result(fake):
+    client = anthropic.AsyncAnthropic(base_url=fake.url, api_key="test", max_retries=0)
+    bad = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "{}"}]}]
+    with pytest.raises(anthropic.BadRequestError, match="unexpected `tool_use_id`"):
+        async with client.messages.stream(model="claude-test", max_tokens=100, messages=bad) as stream:
+            await stream.get_final_message()
 
 
 async def test_anthropic_sdk_sees_400_for_orphan_tool_result(fake):

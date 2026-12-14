@@ -25,6 +25,10 @@ function open(): DatabaseSync {
         message    TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS messages_session ON messages (session_id, id);
+      CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id    TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS facts (
         user_id TEXT NOT NULL,
         key     TEXT NOT NULL,
@@ -46,6 +50,14 @@ export function loadMessages(sessionId: string): ModelMessage[] {
 export function appendMessages(sessionId: string, userId: string, messages: ModelMessage[]): void {
   const insert = open().prepare("INSERT INTO messages (session_id, user_id, message) VALUES (?, ?, ?)");
   for (const m of messages) insert.run(sessionId, userId, JSON.stringify(m));
+}
+
+/** The user a session belongs to. The first user to post in a session becomes its owner. */
+export function claimSession(sessionId: string, userId: string): string {
+  const conn = open();
+  conn.prepare("INSERT OR IGNORE INTO sessions (session_id, user_id) VALUES (?, ?)").run(sessionId, userId);
+  const row = conn.prepare("SELECT user_id FROM sessions WHERE session_id = ?").get(sessionId) as { user_id: string };
+  return row.user_id;
 }
 
 export function getFacts(userId: string): Record<string, string> {

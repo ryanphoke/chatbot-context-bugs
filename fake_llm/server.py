@@ -2,7 +2,7 @@
 
 Endpoints:
 - POST /v1/chat/completions   OpenAI Chat Completions (streaming and non-streaming)
-- POST /v1/messages           Anthropic Messages (non-streaming)
+- POST /v1/messages           Anthropic Messages (streaming and non-streaming)
 - GET  /_fake/calls           every request received, normalized (see Call)
 - POST /_fake/reset           forget recorded calls
 
@@ -161,18 +161,24 @@ def _openai_stream(reply: dict, include_usage: bool):
     base = {k: reply[k] for k in ("id", "created", "model")} | {"object": "chat.completion.chunk"}
     choice = reply["choices"][0]
     msg = choice["message"]
-    delta: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+    # Text arrives a word at a time, as it does from the real API.
+    words = _words(msg.get("content") or "")
+    deltas: list[dict[str, Any]] = [{"role": "assistant", "content": words[0] if words else ""}]
+    deltas += [{"content": w} for w in words[1:]]
     if msg.get("tool_calls"):
-        delta["tool_calls"] = [dict(c, index=i) for i, c in enumerate(msg["tool_calls"])]
-    chunks = [
-        base | {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
-        base | {"choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}]},
-    ]
+        deltas.append({"tool_calls": [dict(c, index=i) for i, c in enumerate(msg["tool_calls"])]})
+    chunks = [base | {"choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas]
+    chunks.append(base | {"choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}]})
     if include_usage:
         chunks.append(base | {"choices": [], "usage": reply["usage"]})
     for chunk in chunks:
         yield f"data: {json.dumps(chunk)}\n\n"
     yield "data: [DONE]\n\n"
+
+
+def _words(text: str) -> list[str]:
+    """Split text into stream deltas that join back to exactly the same text."""
+    return re.findall(r"\S+\s*|\s+", text)
 
 
 # --------------------------------------------------------------------------
@@ -267,6 +273,40 @@ def _anthropic_reply(body: dict, n: int, call: Call) -> dict:
     }
 
 
+def _anthropic_stream(reply: dict):
+    """The same reply as a Messages API SSE stream."""
+
+    def event(name: str, data: dict) -> str:
+        return f"event: {name}\ndata: {json.dumps(data)}\n\n"
+
+    start = reply | {"content": [], "stop_reason": None, "usage": reply["usage"] | {"output_tokens": 1}}
+    yield event("message_start", {"type": "message_start", "message": start})
+    for i, block in enumerate(reply["content"]):
+        if block["type"] == "text":
+            yield event(
+                "content_block_start",
+                {"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}},
+            )
+            for w in _words(block["text"]):
+                delta = {"type": "text_delta", "text": w}
+                yield event("content_block_delta", {"type": "content_block_delta", "index": i, "delta": delta})
+        else:
+            opening = {"type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}
+            yield event("content_block_start", {"type": "content_block_start", "index": i, "content_block": opening})
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+            yield event("content_block_delta", {"type": "content_block_delta", "index": i, "delta": delta})
+        yield event("content_block_stop", {"type": "content_block_stop", "index": i})
+    yield event(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": reply["stop_reason"], "stop_sequence": None},
+            "usage": {"output_tokens": reply["usage"]["output_tokens"]},
+        },
+    )
+    yield event("message_stop", {"type": "message_stop"})
+
+
 # --------------------------------------------------------------------------
 # App
 # --------------------------------------------------------------------------
@@ -314,13 +354,14 @@ def create_app() -> FastAPI:
         body = await request.json()
         call = _anthropic_call(body)
         n = record(call)
-        if body.get("stream"):
-            return reject("anthropic", InvalidRequest("The fake model server does not stream Anthropic responses."))
         try:
             _anthropic_validate(body.get("messages", []))
         except InvalidRequest as exc:
             return reject("anthropic", exc)
-        return JSONResponse(_anthropic_reply(body, n, call))
+        reply = _anthropic_reply(body, n, call)
+        if body.get("stream"):
+            return StreamingResponse(_anthropic_stream(reply), media_type="text/event-stream")
+        return JSONResponse(reply)
 
     @app.get("/_fake/calls")
     async def list_calls() -> dict:
