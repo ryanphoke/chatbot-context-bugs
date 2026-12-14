@@ -5,11 +5,11 @@ A small local server that answers like the OpenAI and Anthropic APIs, records ev
 | Endpoint | What it does |
 |---|---|
 | `POST /v1/chat/completions` | OpenAI Chat Completions, streaming and non-streaming |
-| `POST /v1/messages` | Anthropic Messages (non-streaming) |
+| `POST /v1/messages` | Anthropic Messages, streaming and non-streaming |
 | `GET /_fake/calls` | every request received, plus any rejected ones |
 | `POST /_fake/reset` | forget what was recorded |
 
-Replies are scripted. A user message containing "look up order 4417" makes the model call the `get_order` tool. Anything else gets `(ack #n)`. A request whose tool calls and tool results don't pair up is rejected, which is how the "trimming split a tool call from its result" bug shows up in production.
+Streamed replies arrive a word at a time, as they do from the real APIs. Replies are scripted. A user message containing "look up order 4417" makes the model call the `get_order` tool. Anything else gets `(ack #n)`. A request whose tool calls and tool results don't pair up is rejected, which is how the "trimming split a tool call from its result" bug shows up in production.
 
 ## Use it
 

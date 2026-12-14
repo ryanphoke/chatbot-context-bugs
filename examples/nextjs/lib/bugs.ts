@@ -3,7 +3,14 @@
  * turns bugs on, and with no bugs on the app is the fixed version.
  */
 
-export const ALL_BUGS = ["trim_newest", "split_tool_pair", "shared_memory", "stale_facts_cache"] as const;
+export const ALL_BUGS = [
+  "trim_newest",
+  "split_tool_pair",
+  "shared_memory",
+  "stale_facts_cache",
+  "tool_output_bloat",
+  "unbound_session",
+] as const;
 
 export type Bug = (typeof ALL_BUGS)[number];
 

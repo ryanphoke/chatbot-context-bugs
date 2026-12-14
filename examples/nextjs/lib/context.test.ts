@@ -1,7 +1,7 @@
 import type { ModelMessage } from "ai";
 import { describe, expect, it } from "vitest";
 import { activeBugs } from "./bugs";
-import { buildInstructions, selectWindow } from "./context";
+import { buildInstructions, compactOldToolResults, selectWindow } from "./context";
 
 const user = (text: string): ModelMessage => ({ role: "user", content: text });
 const assistant = (text: string): ModelMessage => ({ role: "assistant", content: text });
@@ -62,5 +62,38 @@ describe("activeBugs and instructions", () => {
 
   it("lists the user's facts in the instructions", () => {
     expect(buildInstructions({ name: "Alice" })).toContain("- name: Alice");
+  });
+});
+
+describe("compactOldToolResults", () => {
+  const bigResult: ModelMessage = {
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        toolCallId: "call_1",
+        toolName: "get_order",
+        output: { type: "json", value: { tracking: "x".repeat(2000) } },
+      },
+    ],
+  };
+
+  it("replaces earlier tool results with a short note and keeps the call/result pairing", () => {
+    const [call, result] = compactOldToolResults([toolCall, bigResult], activeBugs(""));
+    expect(call).toBe(toolCall);
+    expect(result.role).toBe("tool");
+    const part = (result.content as Array<{ type: string; toolCallId: string; output: unknown }>)[0];
+    expect(part.toolCallId).toBe("call_1");
+    expect(part.output).toEqual({ type: "text", value: expect.stringContaining("Call get_order again") });
+    expect(JSON.stringify(result).length).toBeLessThan(400);
+  });
+
+  it("leaves user and assistant messages alone", () => {
+    const window = [user("hi"), assistant("hello")];
+    expect(compactOldToolResults(window, activeBugs(""))).toEqual(window);
+  });
+
+  it("tool_output_bloat sends old results in full", () => {
+    expect(compactOldToolResults([toolCall, bigResult], activeBugs("tool_output_bloat"))[1]).toBe(bigResult);
   });
 });

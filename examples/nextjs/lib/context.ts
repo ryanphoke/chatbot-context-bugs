@@ -29,6 +29,33 @@ export function selectWindow(history: ModelMessage[], maxMessages: number, bugs:
   return firstUser === -1 ? window : window.slice(firstUser);
 }
 
+/**
+ * Tool results from earlier turns, replaced with a short note.
+ *
+ * The answer that used them is still in the history, and the tool can be called
+ * again for fresh data. Without this, every lookup stays in the prompt in full
+ * on every later turn: costs climb, and in a token-limited window the old tool
+ * output pushes out what the user actually said.
+ */
+export function compactOldToolResults(window: ModelMessage[], bugs: Set<Bug>): ModelMessage[] {
+  if (bugs.has("tool_output_bloat")) {
+    // BUG tool_output_bloat: old tool output is resent in full on every turn.
+    return window;
+  }
+  return window.map((m) => {
+    if (m.role !== "tool") return m;
+    return {
+      ...m,
+      content: m.content.map((part) => {
+        if (part.type !== "tool-result") return part;
+        const size = JSON.stringify(part.output).length;
+        const note = `[Result from an earlier turn, removed to save context (${size} characters). Call ${part.toolName} again if you need its details.]`;
+        return { ...part, output: { type: "text" as const, value: note } };
+      }),
+    };
+  });
+}
+
 export function buildInstructions(facts: Record<string, string>): string {
   const lines = Object.entries(facts).map(([k, v]) => `- ${k}: ${v}`);
   return [

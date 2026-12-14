@@ -50,7 +50,7 @@ def fake() -> Iterator[FakeLLMServer]:
 def app(fake: FakeLLMServer, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Target]:
     target_cls = TARGETS[os.getenv("TARGET", "nextjs")]
     target = target_cls(
-        openai_base_url=fake.openai_base_url,
+        fake_url=fake.url,
         db_path=tmp_path_factory.mktemp("blackbox") / "chat.db",
         bug_modes=os.getenv("BUG_MODES", ""),
         max_history_messages=MAX_HISTORY_MESSAGES,

@@ -1,6 +1,7 @@
 """Run the black-box suite once on the fixed app and once per planted bug.
 
-    python -m blackbox.run_matrix                  # prints the table
+    python -m blackbox.run_matrix                         # every target; prints the tables
+    python -m blackbox.run_matrix --target nextjs-anthropic
     python -m blackbox.run_matrix --write docs/blackbox_results.md
 
 Pass criteria: the fixed app passes every test, and every bug makes the
@@ -17,8 +18,9 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from blackbox.targets import TARGET_BUGS, TARGETS
+
 REPO = Path(__file__).resolve().parent.parent
-BUGS = ["trim_newest", "split_tool_pair", "shared_memory", "stale_facts_cache"]
 
 
 def run_suite(bug: str, target: str) -> dict[str, tuple[str, bool]]:
@@ -43,47 +45,64 @@ def run_suite(bug: str, target: str) -> dict[str, tuple[str, bool]]:
         return results
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--target", default=os.getenv("TARGET", "nextjs"))
-    parser.add_argument("--write", type=Path, help="also write the table as markdown to this file")
-    args = parser.parse_args()
+def matrix(target: str) -> tuple[list[str], bool]:
+    """Markdown table for one target, and whether every result was as expected."""
+    runs = {"(none: fixed)": run_suite("", target)}
+    # The bugs to try are the ones the tests say they catch (@pytest.mark.catches)
+    # and this target's app can switch on.
+    for bug in dict.fromkeys(catches for catches, _ in runs["(none: fixed)"].values() if catches):
+        if bug in TARGET_BUGS[target]:
+            runs[bug] = run_suite(bug, target)
 
-    runs = {"(none: fixed)": run_suite("", args.target)}
-    for bug in BUGS:
-        runs[bug] = run_suite(bug, args.target)
-
-    tests = list(runs["(none: fixed)"])
     ok = True
     lines = [
-        f"# Black-box results: `{args.target}` target",
-        "",
-        "Each column is one run of the whole suite against the app with one bug switched on.",
-        "PASS/FAIL is the test's result. The fixed app must pass everything; each bug must fail its own test.",
+        f"## Target: `{target}`",
         "",
         "| Test (catches) | " + " | ".join(runs) + " |",
         "|---|" + "---|" * len(runs),
     ]
-    for test in tests:
-        catches = runs["(none: fixed)"][test][0]
+    for test, (catches, _) in runs["(none: fixed)"].items():
         cells = []
+        if catches not in TARGET_BUGS[target]:
+            catches += " (no such bug mode here)"
         for bug, res in runs.items():
             passed = res[test][1]
-            expected_pass = bug != catches
-            if passed != expected_pass and (bug == "(none: fixed)" or bug == catches):
+            if passed != (bug != catches) and bug in ("(none: fixed)", catches):
                 ok = False
-            mark = "PASS" if passed else "**FAIL**"
-            cells.append(mark + (" ✓" if bug == catches and not passed else ""))
+            cells.append(("PASS" if passed else "**FAIL**") + (" ✓" if bug == catches and not passed else ""))
         lines.append(f"| `{test}` ({catches}) | " + " | ".join(cells) + " |")
-    lines += [
+    lines += ["", "Verdict: " + ("every bug is caught by its test, and the fixed app passes." if ok else "MISMATCH.")]
+    return lines, ok
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--target",
+        action="append",
+        help="target name from blackbox/targets.py; repeat for several (default: every Next.js target)",
+    )
+    parser.add_argument("--write", type=Path, help="also write the tables as markdown to this file")
+    args = parser.parse_args()
+    targets = args.target or ([os.environ["TARGET"]] if os.getenv("TARGET") else list(TARGETS))
+
+    lines = [
+        "# Black-box results",
         "",
-        "Verdict: " + ("every bug is caught by its test, and the fixed app passes." if ok else "MISMATCH, see table."),
+        "Each column is one run of the whole suite against the app with one bug switched on.",
+        "PASS/FAIL is the test's result. The fixed app must pass everything; each bug must fail its own test.",
+        "",
     ]
-    table = "\n".join(lines) + "\n"
-    print(table)
+    all_ok = True
+    for target in targets:
+        table, ok = matrix(target)
+        lines += [*table, ""]
+        all_ok &= ok
+    text = "\n".join(lines)
+    print(text)
     if args.write:
-        args.write.write_text(table, encoding="utf-8")
-    return 0 if ok else 1
+        args.write.write_text(text, encoding="utf-8")
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":
