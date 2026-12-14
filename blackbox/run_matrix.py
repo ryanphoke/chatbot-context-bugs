@@ -18,7 +18,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from blackbox.targets import TARGETS
+from blackbox.targets import TARGET_BUGS, TARGETS
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -48,9 +48,11 @@ def run_suite(bug: str, target: str) -> dict[str, tuple[str, bool]]:
 def matrix(target: str) -> tuple[list[str], bool]:
     """Markdown table for one target, and whether every result was as expected."""
     runs = {"(none: fixed)": run_suite("", target)}
-    # The bugs to try are the ones the tests say they catch (@pytest.mark.catches).
+    # The bugs to try are the ones the tests say they catch (@pytest.mark.catches)
+    # and this target's app can switch on.
     for bug in dict.fromkeys(catches for catches, _ in runs["(none: fixed)"].values() if catches):
-        runs[bug] = run_suite(bug, target)
+        if bug in TARGET_BUGS[target]:
+            runs[bug] = run_suite(bug, target)
 
     ok = True
     lines = [
@@ -61,6 +63,8 @@ def matrix(target: str) -> tuple[list[str], bool]:
     ]
     for test, (catches, _) in runs["(none: fixed)"].items():
         cells = []
+        if catches not in TARGET_BUGS[target]:
+            catches += " (no such bug mode here)"
         for bug, res in runs.items():
             passed = res[test][1]
             if passed != (bug != catches) and bug in ("(none: fixed)", catches):

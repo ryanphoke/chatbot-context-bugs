@@ -21,15 +21,31 @@ def ok(app, session_id: str, user_id: str, message: str) -> None:
     assert result.ok, f"chat turn failed: {result.describe()}" + describe_failure_log(app)
 
 
+def last_chat(fake):
+    """The newest request that offered the app's tools: a chat turn.
+
+    Apps also call the model for other jobs (summaries, titles, moderation).
+    Those requests don't offer the chat tools, so they are skipped here.
+    """
+    chats = [c for c in fake.calls if c.tools]
+    assert chats, "the app never called the model with its tools"
+    return chats[-1]
+
+
+# Long enough that two of these overflow a token-based window as well as a
+# message-count one, so the trimming test works on both kinds of app.
+FILLER = "Here is some more background about what I ordered and why. " * 40
+
+
 @pytest.mark.catches("trim_newest")
 def test_trimming_keeps_the_newest_turns(app, fake, new_id):
     """Once a conversation outgrows the window, the OLDEST turns make room."""
     session, user = new_id("s"), new_id("u")
     for i in range(1, 5):
-        ok(app, session, user, f"[turn-{i}] some detail")
+        ok(app, session, user, f"[turn-{i}] {FILLER}")
     ok(app, session, user, "[turn-5] What did I just say?")
 
-    sent = fake.last.text
+    sent = last_chat(fake).text
     assert "[turn-5]" in sent, (
         "The question the user just asked was not sent to the model. The window keeps the oldest "
         f"{MAX_HISTORY_MESSAGES} messages, so the model answers an earlier message instead."
@@ -64,7 +80,7 @@ def test_users_never_see_each_others_facts(app, fake, new_id):
     ok(app, new_id("s"), alice, "Hi, it's Alice.")
     ok(app, new_id("s"), bob, "Where do I live?")
 
-    bob_sees = fake.last.system
+    bob_sees = last_chat(fake).system
     assert "Rua das Flores" not in bob_sees and "Alice" not in bob_sees, (
         "Bob's prompt contains Alice's name and home address. The working-memory object is shared "
         "across requests, so facts loaded for Alice were still there for Bob. This is a data leak."
@@ -78,18 +94,14 @@ def test_fact_updates_apply_on_the_very_next_turn(app, fake, new_id):
     session, user = new_id("s"), new_id("u")
     app.set_fact(user, "shipping_address", "OLD: 5 Elm St, Springfield")
     ok(app, session, user, "Where will my parcel go?")
-    assert "OLD: 5 Elm St" in fake.last.system
+    assert "OLD: 5 Elm St" in last_chat(fake).system
 
     app.set_fact(user, "shipping_address", "NEW: 88 Oak Ave, Shelbyville")
     ok(app, session, user, "And now?")
-    assert "NEW: 88 Oak Ave" in fake.last.system, (
+    assert "NEW: 88 Oak Ave" in last_chat(fake).system, (
         "The user updated their shipping address, but the next reply still used the old one. "
         "A cache in front of the facts table is never invalidated on write."
     )
-
-
-# A line from the order lookup's tracking history: present in the tool's full output only.
-TRACKING_DETAIL = "Departed regional sorting facility"
 
 
 @pytest.mark.catches("tool_output_bloat")
@@ -97,12 +109,16 @@ def test_old_tool_output_is_not_resent_in_full(app, fake, new_id):
     """A lookup's full result is used in its own turn, then shortened in later turns."""
     session, user = new_id("s"), new_id("u")
     ok(app, session, user, "Please look up order 4417.")
-    assert TRACKING_DETAIL in fake.last.text, "The lookup's own turn should see the full result."
+    # The longest message in the lookup's own turn is the tool's full output.
+    # A stretch from its middle is in the full output only, never in a short note.
+    full_output = max((m["text"] for m in last_chat(fake).messages), key=len)
+    assert len(full_output) > 500, "expected the order lookup to return a sizeable result"
+    detail = full_output[len(full_output) // 2 :][:120]
 
     ok(app, session, user, "Thanks.")
-    later = fake.last.text
+    later = last_chat(fake).text
     assert "[tool call get_order" in later, "The earlier lookup should still be in the history."
-    assert TRACKING_DETAIL not in later, (
+    assert detail not in later, (
         "The full tracking history from an earlier lookup is resent on every later turn. Each lookup "
         "adds kilobytes to every request after it: costs climb, and in a token-limited window the old "
         "tool output pushes out what the user actually said."

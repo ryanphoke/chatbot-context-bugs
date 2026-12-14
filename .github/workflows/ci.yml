@@ -54,10 +54,23 @@ jobs:
           name: bug-zoo-results
           path: docs/
 
-  typescript-blackbox:
-    # The Next.js + Vercel AI SDK chatbot, tested from outside over HTTP with its model
-    # calls pointed at the fake LLM server: fixed version passes, each bug fails its test.
+  blackbox:
+    # The same HTTP-only tests against the Next.js app (on OpenAI and on Claude) and the
+    # FastAPI app, with model calls pointed at the fake LLM server: the fixed versions
+    # pass, and each bug fails its test.
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: agent_demo
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agent_demo"
+          --health-interval 2s --health-timeout 3s --health-retries 20
     defaults:
       run:
         working-directory: examples/nextjs
@@ -82,7 +95,7 @@ jobs:
       - name: Fake LLM server tests
         run: pytest -q tests/test_fake_llm_server.py
         working-directory: .
-      - name: Black-box suite, fixed version and every bug
+      - name: Black-box suite, every target, fixed version and every bug
         run: python -m blackbox.run_matrix --write docs/blackbox_results.md
         working-directory: .
       - uses: actions/upload-artifact@v4

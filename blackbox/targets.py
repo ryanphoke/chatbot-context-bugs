@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -23,6 +24,16 @@ import httpx
 
 REPO = Path(__file__).resolve().parent.parent
 NEXTJS_DIR = REPO / "examples" / "nextjs"
+NEXTJS_BUGS = (
+    "trim_newest",
+    "split_tool_pair",
+    "shared_memory",
+    "stale_facts_cache",
+    "tool_output_bloat",
+    "unbound_session",
+)
+# The FastAPI app (app/) has nine bug modes; these are the ones visible from outside.
+FASTAPI_BUGS = ("trim_newest", "split_tool_pair", "shared_memory", "stale_facts_cache", "tool_output_bloat")
 
 
 @dataclass
@@ -138,20 +149,7 @@ class NextjsTarget:
             stderr=subprocess.STDOUT,
         )
         self.client = httpx.Client(base_url=self.base_url, timeout=300)
-        self._wait_until_up()
-
-    def _wait_until_up(self) -> None:
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"next start exited early; see {self.log_path}")
-            try:
-                if self.client.get("/").status_code == 200:
-                    return
-            except httpx.TransportError:
-                pass
-            time.sleep(0.2)
-        raise RuntimeError(f"next start did not come up within 60 s; see {self.log_path}")
+        _wait_until_up(self.proc, self.client, "/", self.log_path)
 
     def chat(self, session_id: str, user_id: str, message: str) -> ChatResult:
         resp = self.client.post("/api/chat", json={"session_id": session_id, "user_id": user_id, "message": message})
@@ -164,19 +162,85 @@ class NextjsTarget:
         assert resp.status_code == 200, resp.text
 
     def stop(self) -> None:
-        self.client.close()
-        self.proc.terminate()
+        _stop(self.proc, self.client, self._log)
+
+
+class FastapiTarget:
+    """The Python app in app/ (FastAPI, PostgreSQL, the anthropic SDK), started with uvicorn.
+
+    Needs PostgreSQL: `docker compose up -d db`, or DATABASE_URL pointing at one.
+    """
+
+    def __init__(self, *, fake_url: str | None, db_path: Path, bug_modes: str, max_history_messages: int):
+        self.port = _free_port()
+        env = os.environ | {
+            "BUG_MODES": bug_modes,
+            "RECENT_MESSAGES": str(max_history_messages),
+            # This app also trims to a token budget. Room for one full order lookup,
+            # not for two of the long messages in the trimming test.
+            "HISTORY_TOKEN_BUDGET": "1000",
+        }
+        if fake_url is not None:
+            env |= {"ANTHROPIC_BASE_URL": fake_url, "ANTHROPIC_API_KEY": "test-key"}
+        self.log_path = db_path.with_suffix(".log")
+        self._log = self.log_path.open("w", encoding="utf-8")
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(self.port)],
+            cwd=REPO,
+            env=env,
+            stdout=self._log,
+            stderr=subprocess.STDOUT,
+        )
+        self.client = httpx.Client(base_url=f"http://127.0.0.1:{self.port}", timeout=300)
+        _wait_until_up(self.proc, self.client, "/health", self.log_path)
+
+    def chat(self, session_id: str, user_id: str, message: str) -> ChatResult:
+        resp = self.client.post("/chat", json={"session_id": session_id, "user_id": user_id, "message": message})
+        if resp.status_code != 200:
+            return ChatResult(resp.status_code, "", resp.text)
+        data = resp.json()
+        return ChatResult(200, data["reply"])
+
+    def set_fact(self, user_id: str, key: str, value: str) -> None:
+        resp = self.client.put(f"/users/{user_id}/facts/{key}", json={"value": value})
+        assert resp.status_code in (200, 204), resp.text
+
+    def stop(self) -> None:
+        _stop(self.proc, self.client, self._log)
+
+
+def _wait_until_up(proc: subprocess.Popen, client: httpx.Client, path: str, log_path: Path) -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"the app exited early; see {log_path}")
         try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        self._log.close()
+            if client.get(path).status_code == 200:
+                return
+        except httpx.TransportError:
+            pass
+        time.sleep(0.2)
+    raise RuntimeError(f"the app did not come up within 60 s; see {log_path}")
 
 
-TARGETS = {
+def _stop(proc: subprocess.Popen, client: httpx.Client, log) -> None:
+    client.close()
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    log.close()
+
+
+TARGETS: dict[str, Callable[..., Target]] = {
     "nextjs": partial(NextjsTarget, provider="openai"),
     "nextjs-anthropic": partial(NextjsTarget, provider="anthropic"),
+    "fastapi": FastapiTarget,
 }
+
+# Which bug modes each target's app can switch on.
+TARGET_BUGS = {"nextjs": NEXTJS_BUGS, "nextjs-anthropic": NEXTJS_BUGS, "fastapi": FASTAPI_BUGS}
 
 
 def describe_failure_log(target: object) -> str:

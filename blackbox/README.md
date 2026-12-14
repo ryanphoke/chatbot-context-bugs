@@ -2,6 +2,13 @@
 
 These tests check a chatbot from the outside. They start the app with its model SDK pointed at [fake_llm](../fake_llm), send it messages over HTTP the way a user would, and then check what the app sent the model. They never import the app's code, so they work the same on a Python, TypeScript or Go app.
 
+**Shown on two apps.** The same test file runs, without per-app code, against:
+
+- the Next.js + Vercel AI SDK app in [examples/nextjs](../examples/nextjs), on OpenAI and on Claude (`nextjs`, `nextjs-anthropic`)
+- the FastAPI + PostgreSQL + `anthropic` SDK app in [app/](../app) (`fastapi`)
+
+The two apps trim history differently (by message count, and by message count plus a token budget), stream differently, and store tool calls differently. The tests still catch every bug that exists in each app ([docs/blackbox_results.md](../docs/blackbox_results.md)).
+
 | Test | What a user of the buggy app sees |
 |---|---|
 | `test_trimming_keeps_the_newest_turns` | In long chats, it answers an older message instead of the one just asked. |
@@ -19,8 +26,9 @@ These tests check a chatbot from the outside. They start the app with its model 
 cd examples/nextjs && npm ci && npm run build && cd ../..
 pytest blackbox                                  # fixed app on OpenAI: 6 passed
 TARGET=nextjs-anthropic pytest blackbox          # the same app on Claude
+docker compose up -d db && TARGET=fastapi pytest blackbox   # the Python app
 BUG_MODES=shared_memory pytest blackbox          # that bug's test fails
-python -m blackbox.run_matrix --write docs/blackbox_results.md   # every target, fixed + each bug
+python -m blackbox.run_matrix --write docs/blackbox_results.md   # every target, fixed + each bug it has
 ```
 
 The matrix tries each bug named by a test's `@pytest.mark.catches(...)`, so a new test and its bug are picked up without editing the runner.
@@ -33,6 +41,8 @@ Write a target in [targets.py](targets.py) with three methods:
 - `set_fact(user_id, key, value)`: store something the app should know about the user.
 - `stop()`: shut the app down.
 
-Its constructor starts the app with its model base URL set to the fake (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` or the app's own setting). Register it in `TARGETS`, then run `TARGET=<name> pytest blackbox`. The tests themselves don't change.
+Its constructor starts the app with its model base URL set to the fake (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` or the app's own setting). Register it in `TARGETS` and list its bug modes in `TARGET_BUGS` (none, for a client's app), then run `TARGET=<name> pytest blackbox`. The tests themselves don't change.
+
+Two things make the tests portable. They look only at requests that offer the chat tools, so an app's other model calls (summaries, titles, moderation) don't confuse them. And they never hard-code a tool's output: the tool-output test finds the full result in the lookup's own turn, then checks it isn't resent later.
 
 Most context bugs can be caught this way. A few can't: races that depend on exact timing, bugs that only appear with several server processes, and mistakes inside a summarizer. Those need tests written against the app's own code or deployment, like the ones in [tests/](../tests).

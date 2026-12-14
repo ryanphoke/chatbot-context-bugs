@@ -22,6 +22,20 @@ def _reset(fake):
     fake.reset()
 
 
+OPENAI_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_order",
+            "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}},
+        },
+    }
+]
+ANTHROPIC_TOOLS = [
+    {"name": "get_order", "input_schema": {"type": "object", "properties": {"order_id": {"type": "string"}}}}
+]
+
+
 def openai_chat(fake: FakeLLMServer, messages: list[dict], **extra) -> httpx.Response:
     body = {"model": "gpt-test", "messages": messages} | extra
     return httpx.post(f"{fake.openai_base_url}/chat/completions", json=body, timeout=10)
@@ -37,7 +51,11 @@ def test_openai_records_system_and_messages(fake):
 
 
 def test_openai_scripted_tool_call(fake):
-    resp = openai_chat(fake, [{"role": "user", "content": [{"type": "text", "text": "Please look up order 4417."}]}])
+    resp = openai_chat(
+        fake,
+        [{"role": "user", "content": [{"type": "text", "text": "Please look up order 4417."}]}],
+        tools=OPENAI_TOOLS,
+    )
     choice = resp.json()["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
     call = choice["message"]["tool_calls"][0]
@@ -95,7 +113,9 @@ def test_openai_stream(fake):
 
 
 def test_openai_stream_sends_text_word_by_word_then_tool_call(fake):
-    resp = openai_chat(fake, [{"role": "user", "content": "Please look up order 4417."}], stream=True)
+    resp = openai_chat(
+        fake, [{"role": "user", "content": "Please look up order 4417."}], stream=True, tools=OPENAI_TOOLS
+    )
     chunks = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: {")]
     deltas = [c["choices"][0]["delta"] for c in chunks]
     assert [d["content"] for d in deltas if d.get("content")] == ["Let ", "me ", "check ", "that ", "order."]
@@ -111,6 +131,7 @@ async def test_anthropic_sdk_round_trip(fake):
         max_tokens=100,
         system="Known facts: none",
         messages=[{"role": "user", "content": "Please look up order 9902."}],
+        tools=ANTHROPIC_TOOLS,
     )
     assert reply.stop_reason == "tool_use"
     tool_use = next(b for b in reply.content if b.type == "tool_use")
@@ -125,6 +146,7 @@ async def test_anthropic_sdk_stream(fake):
         model="claude-test",
         max_tokens=100,
         messages=[{"role": "user", "content": "Please look up order 9902."}],
+        tools=ANTHROPIC_TOOLS,
     ) as stream:
         pieces = [text async for text in stream.text_stream]
         final = await stream.get_final_message()
@@ -161,3 +183,9 @@ def test_calls_endpoint_and_reset(fake):
     assert data["calls"][0]["text"].endswith("Hi")
     httpx.post(f"{fake.url}/_fake/reset")
     assert httpx.get(f"{fake.url}/_fake/calls").json()["calls"] == []
+
+
+def test_no_tool_call_when_the_request_offers_no_tools(fake):
+    """A summary request quoting "look up order 4417" must get text back, not a tool call."""
+    resp = openai_chat(fake, [{"role": "user", "content": "Summarize: USER: Please look up order 4417."}])
+    assert resp.json()["choices"][0]["finish_reason"] == "stop"

@@ -7,8 +7,9 @@ Endpoints:
 - POST /_fake/reset           forget recorded calls
 
 Replies are scripted, so tests are deterministic and free:
-- If the newest user message says "look up order <n>", the model calls the
-  `get_order` tool with that order id.
+- If the newest user message says "look up order <n>" and the request offers
+  tools, the model calls the `get_order` tool with that order id. (Requests
+  without tools, such as summaries, always get text.)
 - Otherwise it answers "(ack #<n>)", where n counts the calls so far.
 
 Like the real APIs, it rejects a request whose tool calls and tool results don't
@@ -126,7 +127,7 @@ def _newest_user_text(call: Call) -> str | None:
 def _openai_reply(body: dict, n: int, call: Call) -> dict:
     model = body.get("model", "fake-model")
     text = _newest_user_text(call)
-    if text and (match := LOOKUP.search(text)):
+    if call.tools and text and (match := LOOKUP.search(text)):
         message: dict[str, Any] = {
             "role": "assistant",
             "content": "Let me check that order.",
@@ -252,7 +253,7 @@ def _anthropic_reply(body: dict, n: int, call: Call) -> dict:
     if text is None and last.get("role") == "user":
         blocks = [b for b in _anthropic_blocks(last.get("content")) if b.get("type") == "text"]
         text = blocks[-1]["text"] if blocks else None
-    if text and (match := LOOKUP.search(text)):
+    if call.tools and text and (match := LOOKUP.search(text)):
         content: list[dict] = [
             {"type": "text", "text": "Let me check that order."},
             {"type": "tool_use", "id": f"toolu_{n:04d}", "name": "get_order", "input": {"order_id": match.group(1)}},
