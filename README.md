@@ -18,7 +18,7 @@ When users say a chat assistant "ignores what I just said", "forgot what we agre
 | After looking something up, every message errors and the chat never recovers. | Trimming splits a tool call from its result | [8](#8-trimming-splits-a-tool-call-from-its-result-split_tool_pair) |
 | After a lookup it forgets what you said earlier, and costs per message jump. | Old tool output kept in full | [9](#9-old-tool-output-crowding-out-the-conversation-tool_output_bloat) |
 
-**Need this for your own app?** I audit how chatbots and agents build their context, write tests like these against your stack (FastAPI, LangChain/LangGraph, or your own framework), and fix what they find.
+**Need this for your own app?** I audit how chatbots and agents build their context, write tests like these against your stack (FastAPI, LangChain/LangGraph, Next.js and the Vercel AI SDK, or your own framework), and fix what they find.
 
 ## What's here
 
@@ -29,6 +29,8 @@ When users say a chat assistant "ignores what I just said", "forgot what we agre
 - **A "bug zoo"**: nine real-world context bugs, each behind a switch (`BUG_MODES=...`).
 - **Tests that catch each bug.** The fixed version passes all 45 tests (39 for the app, 6 for the LangGraph example). Turning on any bug makes its dedicated test fail, with a message that describes what the user would experience.
 - **The same bugs in LangGraph** ([examples/langgraph](examples/langgraph)), for teams on LangChain.
+- **Four of the bugs in TypeScript** ([examples/nextjs](examples/nextjs)): a Next.js + Vercel AI SDK chatbot, caught by black-box tests that talk to it only over HTTP.
+- **A fake model server** ([fake_llm](fake_llm)) that speaks the OpenAI and Anthropic APIs, records every request and rejects malformed ones the way the real APIs do. Any app, in any language, can point its SDK at it.
 - **A real-model demo** that runs each scenario against Claude, fixed and buggy, and saves the transcripts.
 
 Stack: FastAPI · PostgreSQL (asyncpg) · Claude API (`anthropic` SDK) · pytest · Docker · GitHub Actions. In tests, Claude is replaced by a fake that **records exactly what it was sent** and validates requests the way the API does, so the suite is fast, free and deterministic.
@@ -259,6 +261,34 @@ no_start_on: the request was rejected: messages.0: unexpected tool_use_id found 
 shared_thread: Bob's request contained Alice's address
 ```
 
+## The same bugs in TypeScript (Next.js + Vercel AI SDK)
+
+[`examples/nextjs`](examples/nextjs) is a small Next.js chatbot built on the Vercel AI SDK (`generateText` with a `get_order` tool), with SQLite for history and per-user facts. It carries four of the bugs, each behind the same `BUG_MODES` switch:
+
+| Bug | The buggy code | The fix |
+|---|---|---|
+| `trim_newest` | `history.slice(0, max)` | `history.slice(-max)` |
+| `split_tool_pair` | the window can start on a `tool` message | start the window at the first `user` message |
+| `shared_memory` | a module-level `memory` object reused by every request | a new object per request |
+| `stale_facts_cache` | a `Map` cache of facts with a 60-second TTL, never cleared on write | read facts on every turn |
+
+**It is tested from outside, the way a client's app would be.** The tests in [`blackbox/`](blackbox) never import the app. They start it with its model SDK pointed at [`fake_llm`](fake_llm), a local server that speaks the OpenAI and Anthropic APIs. Then they chat with the app over HTTP and check what it sent the model. Because nothing depends on the app's language, the same tests work against any stack that can point its SDK at a different base URL. That covers Python, TypeScript, Go and others.
+
+| Test | Catches |
+|---|---|
+| `test_trimming_keeps_the_newest_turns` | `trim_newest` |
+| `test_trimming_never_separates_a_tool_call_from_its_result` | `split_tool_pair` |
+| `test_users_never_see_each_others_facts` | `shared_memory` |
+| `test_fact_updates_apply_on_the_very_next_turn` | `stale_facts_cache` |
+
+```bash
+cd examples/nextjs && npm ci && npm test && npm run build && cd ../..
+pytest blackbox                    # fixed version: 4 passed
+python -m blackbox.run_matrix      # fixed + each bug; writes the table below with --write
+```
+
+Result ([docs/blackbox_results.md](docs/blackbox_results.md)): the fixed app passes all four tests, and each bug fails only the test written for it.
+
 ---
 
 ## Running it
@@ -321,11 +351,15 @@ tests/
   test_llm.py       Claude wrapper with the SDK mocked
   fakes.py          recording fake for Claude that validates requests like the API
 examples/langgraph/ the LangGraph agent and its bug checks
+examples/nextjs/   Next.js + Vercel AI SDK chatbot with four of the bugs
+fake_llm/          fake OpenAI/Anthropic server that records what it was sent
+blackbox/          HTTP-only tests that work against an app in any language
+  run_matrix.py      fixed + each bug, writes docs/blackbox_results.md
 scripts/
   bug_zoo.py               runs every mode and writes docs/
   render_results_image.py  draws docs/bug-zoo-results.png
   real_model_demo.py       fixed vs buggy transcripts from the real API
-.github/workflows/ci.yml   lint, types, the full bug zoo, Docker build
+.github/workflows/ci.yml   lint, types, the full bug zoo, the TypeScript black-box matrix, Docker build
 ```
 
 ## Notes and limits

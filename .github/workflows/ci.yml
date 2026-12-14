@@ -54,6 +54,43 @@ jobs:
           name: bug-zoo-results
           path: docs/
 
+  typescript-blackbox:
+    # The Next.js + Vercel AI SDK chatbot, tested from outside over HTTP with its model
+    # calls pointed at the fake LLM server: fixed version passes, each bug fails its test.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/nextjs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: examples/nextjs/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+        working-directory: .
+      - name: Fake LLM server tests
+        run: pytest -q tests/test_fake_llm_server.py
+        working-directory: .
+      - name: Black-box suite, fixed version and every bug
+        run: python -m blackbox.run_matrix --write docs/blackbox_results.md
+        working-directory: .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blackbox-results
+          path: docs/blackbox_results.md
+
   docker:
     runs-on: ubuntu-latest
     steps:

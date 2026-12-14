@@ -20,7 +20,7 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.12"
-packages = ["app"]
+packages = ["app", "fake_llm", "blackbox"]
 ignore_missing_imports = true
 warn_unused_ignores = true
 check_untyped_defs = true
